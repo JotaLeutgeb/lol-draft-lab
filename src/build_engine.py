@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
+import numpy as np
 try:
     from supabase import create_client, Client
 except ImportError:
@@ -22,6 +23,7 @@ except ImportError:
     Client = object  # type: ignore
 from dotenv import load_dotenv
 
+from src.draft_engine import normalize_champ
 from src.utils.ddragon import fetch_core_items
 
 load_dotenv()
@@ -109,7 +111,7 @@ class BuildEngine:
         df = pd.DataFrame()
         loaded_from_supabase = False
         
-        if url and key:
+        if url and key and create_client is not None:
             try:
                 supabase: Client = create_client(url, key)
                 logger.info("Cargando pro_builds desde Supabase...")
@@ -149,7 +151,12 @@ class BuildEngine:
             return False
 
         # Normalizar champion y nombres de ítems
-        df["champion"] = df["champion"].str.strip()
+        df["champion"] = df["champion"].map(lambda x: normalize_champ(x) if pd.notna(x) else "")
+        for side_prefix in ("ally", "enemy"):
+            for r in ROLE_LOWER:
+                col = f"{side_prefix}_{r}"
+                if col in df.columns:
+                    df[col] = df[col].map(lambda x: normalize_champ(x) if pd.notna(x) and str(x).strip() else "")
         df["patch"]    = df["patch"].astype(str).str.strip()
         df["league"]   = df["league"].str.strip()
         self._df = df
@@ -173,7 +180,15 @@ class BuildEngine:
         if not self.is_ready():
             return []
         patches = [p for p in self._df["patch"].unique() if p and p != "unknown"]
-        return sorted(patches, reverse=True)
+
+        def _patch_key(p: str) -> tuple[int, int]:
+            try:
+                major, minor = str(p).split(".", 1)
+                return (int(major), int(minor))
+            except Exception:
+                return (0, 0)
+
+        return sorted(patches, key=_patch_key, reverse=True)
 
     def available_leagues(self) -> list[str]:
         if not self.is_ready():
@@ -183,7 +198,10 @@ class BuildEngine:
     def available_champions(self) -> list[str]:
         if not self.is_ready():
             return []
-        return sorted(self._df["champion"].unique())
+        return sorted(
+            c for c in self._df["champion"].unique()
+            if c and not str(c).startswith("Unknown_")
+        )
 
     # ─────────────────────────────────────────────────────────────────
     # QUERY PRINCIPAL
@@ -217,7 +235,7 @@ class BuildEngine:
             return _empty_result(champion)
 
         n_games   = len(df)
-        win_rate  = df["result"].mean() if "result" in df.columns else 0.0
+        win_rate  = float(df["result"].mean()) if "result" in df.columns else 0.0
         role_dist = df["role"].value_counts().to_dict()
         leagues_d = df["league"].value_counts().to_dict()
         patches_d = df["patch"].value_counts().to_dict()
@@ -320,18 +338,19 @@ class BuildEngine:
 
         for _, row in df.iterrows():
             build_seq = row.get("build")
-            
-            # Soporte dual: si la caché antigua (Parquet) tiene lista vacía o nula,
-            # intentamos leer la lista. Si no existe, ignorar.
-            if not isinstance(build_seq, (list, tuple)) or not build_seq:
+
+            # PyArrow/Parquet deserializa list<struct> como numpy.ndarray; soportar ambos.
+            if build_seq is None or not isinstance(build_seq, (list, tuple, np.ndarray)) or len(build_seq) == 0:
                 continue
 
             full_seq: list[tuple[str, int]] = []
             core_seq: list[tuple[str, int]] = []
             final_boot: tuple[str, int] | None = None
             seen_core = set()
-            
+
             for item in build_seq:
+                if not isinstance(item, dict):
+                    continue
                 name = item.get("name")
                 minute = item.get("minute", 0)
                 if not name:
@@ -484,6 +503,8 @@ class BuildEngine:
                 if not champ or pd.isna(champ) or not str(champ).strip():
                     continue
                 champ = str(champ).strip()
+                if champ.lower().startswith("unknown_"):
+                    continue
                 if champ not in counter:
                     counter[champ] = {"n": 0, "wins": 0}
                 counter[champ]["n"] += 1
@@ -519,6 +540,8 @@ class BuildEngine:
                 if not champ or pd.isna(champ) or not str(champ).strip():
                     continue
                 champ = str(champ).strip()
+                if champ.lower().startswith("unknown_"):
+                    continue
                 win = bool(row.get("result", False))
                 
                 if champ not in counter:

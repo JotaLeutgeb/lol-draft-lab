@@ -5,6 +5,9 @@ data/processed/*
 !data/processed/pro_drafts/
 data/processed/pro_drafts/*
 !data/processed/pro_drafts/pro_drafts.parquet
+!data/processed/pro_builds/
+data/processed/pro_builds/*
+!data/processed/pro_builds/pro_builds.parquet
 __pycache__/
 *.pyc
 *.pyo

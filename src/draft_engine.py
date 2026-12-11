@@ -123,17 +123,21 @@ CHAMP_ALIASES: dict[str, str] = {
     "Nunu &Willump": "Nunu",
     "Wukong": "MonkeyKing",
     "Renata Glasc": "Renata",
+    "RenataGlasc": "Renata",
     "Cho'Gath": "Chogath",
     "Kha'Zix": "Khazix",
+    "KhaZix": "Khazix",
     "Kog'Maw": "KogMaw",
     "Kai'Sa": "Kaisa",
     "Bel'Veth": "Belveth",
     "K'Sante": "KSante",
     "Vel'Koz": "Velkoz",
+    "VelKoz": "Velkoz",
     "Rek'Sai": "RekSai",
     "LeBlanc": "Leblanc",
     "Jarvan IV": "JarvanIV",
     "Dr. Mundo": "DrMundo",
+    "Dr.Mundo": "DrMundo",
     "Miss Fortune": "MissFortune",
     "Twisted Fate": "TwistedFate",
     "Lee Sin": "LeeSin",
@@ -524,11 +528,11 @@ class DraftEngine:
 
         # 3. WR de la compo (solo si el draft está completo)
         wr_completa = None
-        our_all_filled = all(v for v in state.blue_picks.values() if our_side == "blue") or \
-                         all(v for v in state.red_picks.values() if our_side == "red")
+        our_picks_map = state.blue_picks if our_side == "blue" else state.red_picks
+        our_all_filled = all(bool(our_picks_map.get(r)) for r in ROLE_ORDER)
         if our_all_filled and n_games > 0:
             wins = (df_matched["winner"].str.lower() == df_matched["matched_our_side"].str.lower()).sum()
-            wr_completa = wins / n_games
+            wr_completa = float(wins / n_games)
 
         # Construir pool de ignorados (bans + ya elegidos)
         banned_champs = [b.lower() for b in state.blue_bans + state.red_bans if b]

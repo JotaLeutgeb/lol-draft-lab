@@ -13,7 +13,7 @@ from src.build_engine import BuildEngine, BuildQueryResult, STARTER_OR_CONSUMABL
 
 ROLE_ORDER   = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 ROLE_ICONS   = {"TOP": "🛡️", "JUNGLE": "🌿", "MID": "⚡", "BOT": "🏹", "SUPPORT": "💎"}
-QUALITY_LEAGUES = ["LCK", "LES", "LCS", "LEC", "CBLOL", "VCS", "PCS", "LLA"]
+QUALITY_LEAGUES = ["LCK", "LPL", "LCS", "LEC", "CBLOL", "LCP", "WLDs", "MSI", "FST", "EWC"]
 
 WR_GREEN = "#4ADE80"
 WR_RED   = "#F87171"
@@ -207,10 +207,14 @@ def render_build_lab(engine: BuildEngine, dd_ver: str):
 
     with ctrl5:
         ally_options = [c for c in all_champs_merged if c != st.session_state.bl_champion]
+        valid_allies = [c for c in st.session_state.bl_allies if c in ally_options]
+        if "bl_allies_ms" not in st.session_state:
+            st.session_state.bl_allies_ms = valid_allies
+        else:
+            st.session_state.bl_allies_ms = [c for c in st.session_state.bl_allies_ms if c in ally_options]
         sel_allies = st.multiselect(
             "🤝 Aliados (mismo equipo)",
             options=ally_options,
-            default=st.session_state.bl_allies,
             max_selections=4,
             key="bl_allies_ms",
             placeholder="Agregar aliado...",
@@ -219,10 +223,14 @@ def render_build_lab(engine: BuildEngine, dd_ver: str):
 
     with ctrl6:
         rival_options = [c for c in all_champs_merged if c != st.session_state.bl_champion]
+        valid_rivals = [c for c in st.session_state.bl_rivals if c in rival_options]
+        if "bl_rivals_ms" not in st.session_state:
+            st.session_state.bl_rivals_ms = valid_rivals
+        else:
+            st.session_state.bl_rivals_ms = [c for c in st.session_state.bl_rivals_ms if c in rival_options]
         sel_rivals = st.multiselect(
             "⚔️ Rivales (equipo contrario)",
             options=rival_options,
-            default=st.session_state.bl_rivals,
             max_selections=5,
             key="bl_rivals_ms",
             placeholder="Agregar rival...",
@@ -408,7 +416,11 @@ def _render_tactical_context_block(result: BuildQueryResult, dd_ver: str):
     """Bloque principal de contexto táctico con 2 columnas (Aliados vs Rivales)."""
     
     selected_rank = st.session_state.get("bl_selected_build")
-    
+    selected_build = next((b for b in result.builds if b.rank == selected_rank), None) if selected_rank else None
+    if selected_rank and selected_build is None:
+        st.session_state.bl_selected_build = None
+        selected_rank = None
+
     st.markdown(
         f'<div style="background:linear-gradient(90deg, rgba(59,130,246,0.05), rgba(239,68,68,0.05));'
         f'border-radius:16px; padding:24px; border:1px solid rgba(255,255,255,0.05);">'
@@ -419,15 +431,10 @@ def _render_tactical_context_block(result: BuildQueryResult, dd_ver: str):
     
     col_allies, col_enemies = st.columns(2)
     
-    if selected_rank:
-        build = next((b for b in result.builds if b.rank == selected_rank), None)
-        if build:
-            # Procesar datos por rol para esta build específica
-            ally_role_freq = _aggregate_role_freq(build.ally_comps)
-            enemy_role_freq = _aggregate_role_freq(build.enemy_comps)
-        else:
-            st.error("Error al recuperar los datos de la build.")
-            return
+    if selected_build is not None:
+        # Procesar datos por rol para esta build específica
+        ally_role_freq = _aggregate_role_freq(selected_build.ally_comps)
+        enemy_role_freq = _aggregate_role_freq(selected_build.enemy_comps)
     else:
         # Modo GLOBAL: Usamos los datos pre-agregados por el engine
         ally_role_freq = result.ally_role_freq

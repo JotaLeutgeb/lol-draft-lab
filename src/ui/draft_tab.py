@@ -6,7 +6,65 @@ from typing import Optional
 import streamlit as st
 import requests
 
-from src.draft_engine import DraftEngine, DraftState, normalize_champ
+from src.draft_engine import (
+    CounterSuggestion,
+    DraftAnalysisResult,
+    DraftEngine,
+    DraftState,
+    PickSuggestion,
+    normalize_champ,
+)
+
+
+def _serialize_suggestion(item) -> dict:
+    return {
+        "champion": str(item.champion),
+        "role": str(item.role),
+        "win_rate": float(item.win_rate),
+        "n_games": int(item.n_games),
+        "leagues": {str(k): int(v) for k, v in (item.leagues or {}).items()},
+    }
+
+
+def _serialize_draft_result(result) -> dict:
+    """Convierte DraftAnalysisResult a tipos primitivos para que st.cache_data nunca falle con PicklingError."""
+    return {
+        "counter_picks": {
+            str(role): [_serialize_suggestion(cp) for cp in items]
+            for role, items in (result.counter_picks or {}).items()
+        },
+        "next_picks": {
+            str(role): [_serialize_suggestion(p) for p in items]
+            for role, items in (result.next_picks or {}).items()
+        },
+        "n_matching_games": int(result.n_matching_games),
+        "wr_compo_completa": (
+            float(result.wr_compo_completa)
+            if result.wr_compo_completa is not None
+            else None
+        ),
+        "leagues_distribution": {
+            str(k): int(v) for k, v in (result.leagues_distribution or {}).items()
+        },
+        "patches_found": [str(p) for p in (result.patches_found or [])],
+    }
+
+
+def _deserialize_draft_result(payload: dict) -> DraftAnalysisResult:
+    return DraftAnalysisResult(
+        counter_picks={
+            role: [CounterSuggestion(**item) for item in items]
+            for role, items in payload.get("counter_picks", {}).items()
+        },
+        next_picks={
+            role: [PickSuggestion(**item) for item in items]
+            for role, items in payload.get("next_picks", {}).items()
+        },
+        n_matching_games=payload.get("n_matching_games", 0),
+        wr_compo_completa=payload.get("wr_compo_completa"),
+        leagues_distribution=payload.get("leagues_distribution", {}),
+        patches_found=payload.get("patches_found", []),
+    )
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -49,14 +107,14 @@ def _cached_draft_query(
     our_side: str,
     leagues_key: tuple[str, ...],
     patches_key: tuple[str, ...],
-):
+) -> dict:
     st_obj = DraftState(
         blue_picks=dict(blue_items),
         red_picks=dict(red_items),
         blue_bans=list(blue_bans),
         red_bans=list(red_bans),
     )
-    return _engine.query(
+    res = _engine.query(
         state=st_obj,
         our_side=our_side,
         leagues=list(leagues_key),
@@ -65,6 +123,7 @@ def _cached_draft_query(
         min_games=3,
         top_n=10,
     )
+    return _serialize_draft_result(res)
 
 ROLE_ORDER  = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 ROLE_ICONS  = {"TOP": "🛡️", "JUNGLE": "🌿", "MID": "⚡", "BOT": "🏹", "SUPPORT": "💎"}
@@ -502,7 +561,7 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
     patches_key = tuple(patch_filter) if patch_filter else ()
 
     with st.spinner("Consultando base de datos pro..."):
-        result = _cached_draft_query(
+        cached_payload = _cached_draft_query(
             engine,
             tuple(state.blue_picks.items()),
             tuple(state.red_picks.items()),
@@ -512,6 +571,7 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
             leagues_key,
             patches_key,
         )
+        result = _deserialize_draft_result(cached_payload)
         pick_order_map = _cached_pick_order_map(engine, leagues_key, patches_key)
 
     # KPIs

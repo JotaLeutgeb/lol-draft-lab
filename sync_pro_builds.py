@@ -25,14 +25,21 @@ import os
 import re
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
-from supabase import create_client, Client
+try:
+    from supabase import create_client, Client
+except ImportError:
+    create_client = None  # type: ignore
+    Client = object  # type: ignore
 from dotenv import load_dotenv
+
+from src.draft_engine import normalize_champ
 
 load_dotenv()
 
@@ -68,17 +75,77 @@ IGNORED_ITEMS = {
     "Elixir of Wrath", "Tear of the Goddess",  # a veces aparece como primer "ítem"
 }
 
-# Torneos a scrapear — formato: nombre en URL de gol.gg
-# Para agregar torneos: buscar en https://gol.gg/tournament/list/
+# Torneos a scrapear — formato: nombre exacto en gol.gg (Season 16 / 2026)
+# Verificar nombres en https://gol.gg/tournament/list/
 TOURNAMENTS: list[dict] = [
+    # Internacionales 2026
+    {"name": "Worlds 2026 Main Event", "league": "WLDs"},
+    {"name": "Worlds 2026 Play-In", "league": "WLDs"},
+    {"name": "MSI 2026", "league": "MSI"},
+    {"name": "Esports World Cup 2026", "league": "EWC"},
+    {"name": "2026 First Stand", "league": "FST"},
+    # LCK 2026
+    {"name": "LCK 2026 Season Playoffs", "league": "LCK"},
+    {"name": "LCK 2026 Season Play-In", "league": "LCK"},
+    {"name": "LCK 2026 Rounds 3-4", "league": "LCK"},
+    {"name": "LCK 2026 Road to MSI", "league": "LCK"},
     {"name": "LCK 2026 Rounds 1-2", "league": "LCK"},
+    {"name": "LCK Cup 2026", "league": "LCK"},
+    # LPL 2026
+    {"name": "LPL 2026 Regional Finals", "league": "LPL"},
+    {"name": "LPL 2026 Grand Finals", "league": "LPL"},
+    {"name": "LPL 2026 Split 3", "league": "LPL"},
+    {"name": "LPL 2026 Split 2 Playoffs", "league": "LPL"},
+    {"name": "LPL 2026 Split 2", "league": "LPL"},
+    {"name": "LPL 2026 Split 1 Playoffs", "league": "LPL"},
+    {"name": "LPL 2026 Split 1", "league": "LPL"},
+    # LEC 2026
+    {"name": "LEC 2026 Summer Playoffs", "league": "LEC"},
+    {"name": "LEC 2026 Summer Season", "league": "LEC"},
+    {"name": "LEC 2026 Spring Playoffs", "league": "LEC"},
     {"name": "LEC 2026 Spring Season", "league": "LEC"},
+    {"name": "LEC 2026 Versus Playoffs", "league": "LEC"},
+    {"name": "LEC 2026 Versus Season", "league": "LEC"},
+    # LCS 2026
+    {"name": "LCS 2026 Summer Playoffs", "league": "LCS"},
+    {"name": "LCS 2026 Summer", "league": "LCS"},
+    {"name": "LCS 2026 Spring Playoffs", "league": "LCS"},
     {"name": "LCS 2026 Spring", "league": "LCS"},
+    {"name": "LCS 2026 Lock-In", "league": "LCS"},
+    # CBLOL 2026
+    {"name": "CBLOL 2026 Split 2 Playoffs", "league": "CBLOL"},
+    {"name": "CBLOL 2026 Split 2", "league": "CBLOL"},
+    {"name": "CBLOL 2026 Split 1 Playoffs", "league": "CBLOL"},
+    {"name": "CBLOL 2026 Split 1", "league": "CBLOL"},
+    {"name": "CBLOL Cup 2026", "league": "CBLOL"},
+    # LCP 2026
+    {"name": "LCP 2026 Split 3", "league": "LCP"},
+    {"name": "LCP 2026 Split 2 Playoffs", "league": "LCP"},
     {"name": "LCP 2026 Split 2", "league": "LCP"},
-    {"name": "First Stand 2026", "league": "INT"},
-    {"name": "Americas Cup 2026", "league": "LTA"},
-    {"name": "LES 2026 Spring", "league": "LES"},
+    {"name": "LCP 2026 Split 1 Playoffs", "league": "LCP"},
+    {"name": "LCP 2026 Split 1", "league": "LCP"},
 ]
+
+_SESSION: Optional[requests.Session] = None
+
+
+def _get_session() -> requests.Session:
+    global _SESSION
+    if _SESSION is None:
+        from urllib3.util.retry import Retry
+        s = requests.Session()
+        retry = Retry(
+            total=3,
+            backoff_factor=1.5,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET", "POST"],
+        )
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+        s.headers.update(HEADERS)
+        _SESSION = s
+    return _SESSION
 
 HEADERS = {
     "User-Agent": (
@@ -128,10 +195,11 @@ def fetch_game_ids_from_tournament(tournament_name: str) -> list[dict]:
     """
     url_name = quote(tournament_name)
     url = f"{BASE_URL}/tournament/tournament-matchlist/{url_name}/"
+    session = _get_session()
 
     logger.info(f"Descargando matchlist: {url}")
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = session.get(url, timeout=15)
         if resp.status_code != 200:
             logger.warning(f"  HTTP {resp.status_code} para {tournament_name}")
             return []
@@ -159,20 +227,18 @@ def fetch_game_ids_from_tournament(tournament_name: str) -> list[dict]:
 
     if not game_span or not patch_span:
         logger.warning(f"  No se pudieron identificar las columnas GAME/PATCH. Headers: {[s['name'] for s in header_spans]}")
-        # Intentar fallback agresivo o continuar
 
-    game_metadatas: list[dict] = []
     rows = table.find_all("tr")[1:]  # Saltear header
-
-    import re
     patch_regex = re.compile(r"(\d{1,2}\.\d{1,2})")
+
+    series_entries: list[tuple[str, str]] = []
+    seen_series: set[str] = set()
 
     for row in rows:
         cols = row.find_all("td")
         if not cols:
             continue
 
-        # Extraer Patch: buscar el primer texto que parezca un patch dentro del span de PATCH
         patch = "unknown"
         if patch_span:
             start, width = patch_span["start"], patch_span["width"]
@@ -183,8 +249,7 @@ def fetch_game_ids_from_tournament(tournament_name: str) -> list[dict]:
                     if m:
                         patch = m.group(1)
                         break
-        
-        # Extraer Link de Serie: buscar el primer 'a' dentro del span de GAME
+
         series_url = None
         if game_span:
             start, width = game_span["start"], game_span["width"]
@@ -194,25 +259,30 @@ def fetch_game_ids_from_tournament(tournament_name: str) -> list[dict]:
                     if a_tag:
                         series_url = a_tag["href"]
                         break
-        
+
         if not series_url:
             continue
-            
-        # Reconstruir URL de serie de forma robusta
+
         if "/game/stats/" in series_url:
             parts = series_url.split("/game/stats/")
             id_str = parts[1].split("/")[0]
             series_url = f"{BASE_URL}/game/stats/{id_str}/page-summary/"
         elif series_url.startswith("/"):
             series_url = BASE_URL + series_url
-        
-        # Encontrar todas las partidas de esta serie
-        gids = fetch_all_game_ids_from_series(series_url)
-        for gid in gids:
-            game_metadatas.append({
-                "game_id": gid,
-                "patch": patch
-            })
+
+        if series_url not in seen_series:
+            seen_series.add(series_url)
+            series_entries.append((series_url, patch))
+
+    game_metadatas: list[dict] = []
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future_map = {
+            executor.submit(fetch_all_game_ids_from_series, s_url): p
+            for s_url, p in series_entries
+        }
+        for future, p in future_map.items():
+            for gid in future.result():
+                game_metadatas.append({"game_id": gid, "patch": p})
 
     # Dedup por game_id
     seen = set()
@@ -228,20 +298,17 @@ def fetch_game_ids_from_tournament(tournament_name: str) -> list[dict]:
 
 def fetch_all_game_ids_from_series(series_url: str) -> list[int]:
     """Sigue el link de una serie para encontrar todos los IDs de partidas individuales."""
-    # Asegurarnos de que el link vaya a page-summary o similar que liste los juegos
     if "page-summary" not in series_url and "page-game" not in series_url:
         series_url = series_url.replace("page-preview", "page-summary")
 
     try:
-        resp = requests.get(series_url, headers=HEADERS, timeout=10)
+        resp = _get_session().get(series_url, timeout=10)
         if resp.status_code != 200:
             return []
-        
+
         soup = BeautifulSoup(resp.text, "html.parser")
         game_ids = []
-        
-        # Buscar el menú de navegación de partidas (Game 1, Game 2, etc.)
-        # Suele estar en links que contienen "page-game"
+
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if "/game/stats/" in href and ("/page-game/" in href or "/page-summary/" in href):
@@ -252,8 +319,7 @@ def fetch_all_game_ids_from_series(series_url: str) -> list[int]:
                         gid = int(id_str)
                         if gid not in game_ids:
                             game_ids.append(gid)
-        
-        # Si no encontró nada en los links, quizás es una serie de un solo juego y el ID está en la URL
+
         if not game_ids:
             parts = series_url.split("/game/stats/")
             if len(parts) > 1:
@@ -274,15 +340,13 @@ def fetch_game_metadata(game_id: int) -> dict:
     """
     url = f"{BASE_URL}/game/stats/{game_id}/page-game/"
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = _get_session().get(url, timeout=15)
         if resp.status_code != 200:
             return {}
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        # Equipos — en el título generalmente "TeamA vs TeamB"
         title = soup.find("title")
         title_text = title.get_text() if title else ""
-        # Buscar patch en el HTML
         patch = _extract_patch(soup, title_text)
 
         return {"patch": patch, "raw_title": title_text}
@@ -327,14 +391,13 @@ def fetch_player_ajax(game_id: int, player_id: int) -> list[dict]:
     url = f"{BASE_URL}/game/ajax.build.php"
     payload = f"game_id={game_id}&player_id={player_id}"
     headers = {
-        **HEADERS,
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         "X-Requested-With": "XMLHttpRequest",
         "Referer": f"{BASE_URL}/game/stats/{game_id}/page-builds/"
     }
-    
+
     try:
-        resp = requests.post(url, headers=headers, data=payload, timeout=10)
+        resp = _get_session().post(url, headers=headers, data=payload, timeout=10)
         if resp.status_code == 200:
             return resp.json()
     except Exception as e:
@@ -349,7 +412,7 @@ def scrape_game_builds(game_id: int, league: str, patch: str) -> list[dict]:
     records: list[dict] = []
 
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = _get_session().get(url, timeout=15)
         if resp.status_code != 200:
             logger.warning(f"  HTTP {resp.status_code} para game {game_id}")
             return []
@@ -380,16 +443,17 @@ def scrape_game_builds(game_id: int, league: str, patch: str) -> list[dict]:
             champion = (champ_img.get("title") or "").strip()
             if not champion:
                 src = champ_img.get("src") or ""
-                m_champ = re.search(r'[/\\](?:champion|champions_icon)[/\\]([^/\\.]+)\.png', src, re.IGNORECASE)
+                m_champ = re.search(r'[/\\](?:champion|champions_icon)[/\\]([^/\\]+)\.png', src, re.IGNORECASE)
                 if m_champ:
-                    champion = m_champ.group(1).strip()
+                    champion = unquote(m_champ.group(1)).strip()
         
         if player_id:
-            player_data_map[btn_num] = {"player_id": player_id, "champion": champion or f"Unknown_{btn_num}"}
+            norm_champ = normalize_champ(champion) if champion else f"Unknown_{btn_num}"
+            player_data_map[btn_num] = {"player_id": player_id, "champion": norm_champ}
 
     # 3. Consultar AJAX en paralelo para los 10 jugadores
     results = {}
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         future_to_btn = {
             executor.submit(fetch_player_ajax, game_id, info["player_id"]): btn_num 
             for btn_num, info in player_data_map.items()
@@ -515,8 +579,7 @@ def save_records_to_supabase(records: list[dict]):
     """Sube los registros scrapeados directamente a la tabla pro_builds de Supabase."""
     url = os.environ.get("SUPABASE_URL") or os.environ.get("NEXT_PUBLIC_SUPABASE_URL")
     key = os.environ.get("SUPABASE_KEY") or os.environ.get("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY")
-    if not url or not key:
-        logger.warning("Supabase no configurado en variables de entorno. Se omitirá subida a DB.")
+    if not url or not key or create_client is None:
         return
 
     try:
@@ -559,13 +622,20 @@ def load_scraped_ids() -> set[int]:
     return set()
 
 
-def save_scraped_id(game_id: int):
-    """Registra un game_id como ya scrapeado."""
+def save_scraped_ids(new_ids: list[int] | set[int]):
+    """Registra múltiples game_ids como ya scrapeados."""
+    if not new_ids:
+        return
     scraped = load_scraped_ids()
-    scraped.add(game_id)
+    scraped.update(int(g) for g in new_ids)
     SCRAPED_IDS_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(SCRAPED_IDS_FILE, "w") as f:
-        json.dump(list(scraped), f)
+        json.dump(sorted(scraped), f)
+
+
+def save_scraped_id(game_id: int):
+    """Registra un game_id como ya scrapeado."""
+    save_scraped_ids([game_id])
 
 
 def append_records_to_parquet(records: list[dict]):
@@ -600,6 +670,20 @@ def append_records_to_parquet(records: list[dict]):
 # ENTRY POINT
 # ─────────────────────────────────────────────────────────────────────
 
+def _scrape_one_meta(meta: dict, league: str) -> tuple[int, list[dict]]:
+    gid = meta["game_id"]
+    patch = meta["patch"]
+    if patch == "unknown":
+        game_meta = fetch_game_metadata(gid)
+        patch = game_meta.get("patch", "unknown")
+    try:
+        records = scrape_game_builds(gid, league, patch)
+    except Exception as e:
+        logger.error(f"    Error fatal scrapeando game {gid}: {e}")
+        records = []
+    return gid, records
+
+
 def run_tournament(tournament: dict, scraped_ids: set[int], resume: bool):
     name, league = tournament["name"], tournament["league"]
     logger.info(f"\n{'='*60}")
@@ -611,38 +695,34 @@ def run_tournament(tournament: dict, scraped_ids: set[int], resume: bool):
         logger.warning(f"  Sin partidas para '{name}'. Verificar nombre del torneo en gol.gg.")
         return
 
-    for i, meta in enumerate(game_metas):
-        gid = meta["game_id"]
-        patch = meta["patch"]
+    pending = [m for m in game_metas if not (resume and m["game_id"] in scraped_ids)]
+    skipped = len(game_metas) - len(pending)
+    if skipped:
+        logger.info(f"  {skipped} partidas ya scrapeadas; {len(pending)} pendientes.")
+    if not pending:
+        return
 
-        if resume and gid in scraped_ids:
-            logger.info(f"  [{i+1}/{len(game_metas)}] Game {gid} → ya scrapeado, saltando.")
-            continue
+    batch_records: list[dict] = []
+    batch_gids: list[int] = []
 
-        logger.info(f"  [{i+1}/{len(game_metas)}] Scrapeando game {gid} (Patch {patch})...")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(_scrape_one_meta, m, league) for m in pending]
+        for idx, future in enumerate(futures, start=1):
+            gid, records = future.result()
+            if records:
+                batch_records.extend(records)
+                batch_gids.append(gid)
+            else:
+                logger.warning(f"    Sin datos para game {gid}. Puede estar incompleto en gol.gg.")
 
-        # Si el patch es desconocido, intentamos sacarlo de la metadata de la página
-        if patch == "unknown":
-            game_meta = fetch_game_metadata(gid)
-            patch = game_meta.get("patch", "unknown")
-            if patch == "unknown":
-                logger.warning(f"    No se pudo determinar el patch para game {gid}")
-
-        try:
-            records = scrape_game_builds(gid, league, patch)
-        except Exception as e:
-            logger.error(f"    Error fatal scrapeando game {gid}: {e}")
-            records = []
-
-        if records:
-            append_records_to_parquet(records)
-            save_records_to_supabase(records)
-            save_scraped_id(gid)
-        else:
-            logger.warning(f"    Sin datos para game {gid}. Puede estar incompleto en gol.gg.")
-
-        # Delay mínimo (ya no necesitamos esperar al renderizado)
-        time.sleep(0.5)
+            if len(batch_gids) >= 50 or idx == len(futures):
+                if batch_records:
+                    append_records_to_parquet(batch_records)
+                    save_records_to_supabase(batch_records)
+                    save_scraped_ids(batch_gids)
+                    scraped_ids.update(batch_gids)
+                    batch_records.clear()
+                    batch_gids.clear()
 
 
 def main():
