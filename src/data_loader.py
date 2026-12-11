@@ -30,11 +30,66 @@ logger = logging.getLogger(__name__)
 # Cliente Riot Match-V5
 # ──────────────────────────────────────────────────────────────────
 
+PLATFORM_TO_REGION: dict[str, str] = {
+    "la2": "americas",
+    "la1": "americas",
+    "br1": "americas",
+    "na1": "americas",
+    "euw1": "europe",
+    "eun1": "europe",
+    "tr1": "europe",
+    "ru": "europe",
+    "kr": "asia",
+    "jp1": "asia",
+    "oc1": "sea",
+    "sg2": "sea",
+    "tw2": "sea",
+    "vn2": "sea",
+}
+
+
+def player_slug(riot_id: str) -> str:
+    """Normaliza un Riot ID ('Name#TAG') a un nombre de carpeta seguro."""
+    import re
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", riot_id.strip().replace("#", "__"))
+    return cleaned.strip("_").lower() or "player"
+
+
+def list_local_players() -> list[dict]:
+    """Lista perfiles de jugadores guardados localmente en data/processed/players/."""
+    players_dir = config.DATA_PROCESSED_DIR / "players"
+    if not players_dir.exists():
+        return []
+    results = []
+    for d in sorted(players_dir.iterdir()):
+        if not d.is_dir():
+            continue
+        p_path = d / "participants.parquet"
+        if not p_path.exists():
+            continue
+        meta_path = d / "meta.json"
+        meta = {}
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        results.append({
+            "slug": d.name,
+            "riot_id": meta.get("riot_id", d.name.replace("__", "#")),
+            "platform": meta.get("platform", config.RIOT_PLATFORM),
+            "n_matches": meta.get("n_matches", 0),
+            "updated_at": meta.get("updated_at", ""),
+            "historical_names": meta.get("historical_names", []),
+        })
+    return sorted(results, key=lambda x: x.get("updated_at", ""), reverse=True)
+
+
 class MatchV5Client:
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, platform: Optional[str] = None, region: Optional[str] = None):
         self.api_key = api_key
-        self.platform = config.RIOT_PLATFORM
-        self.region = config.RIOT_REGION
+        self.platform = (platform or config.RIOT_PLATFORM).lower()
+        self.region = (region or PLATFORM_TO_REGION.get(self.platform, config.RIOT_REGION)).lower()
         self.base_url = f"https://{self.region}.api.riotgames.com/lol/match/v5/matches"
         self.session = requests.Session()
         self.session.headers.update({"X-Riot-Token": self.api_key})
@@ -216,7 +271,7 @@ class MatchV5Client:
         from urllib.parse import quote
         encoded_name = quote(game_name)
         encoded_tag = quote(tag_line)
-        url = f"https://americas.api.riotgames.com/riot/account/v1/accounts/by-riot-id/{encoded_name}/{encoded_tag}"
+        url = f"https://{self.region}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/{encoded_name}/{encoded_tag}"
         
         logger.info(f"Fetching PUUID for {game_name}#{tag_line}...")
         data = self._request(url)
@@ -339,6 +394,189 @@ class MatchV5Client:
         df_t = pd.concat(all_t, ignore_index=True) if all_t else pd.DataFrame()
         df_e = pd.concat(all_e, ignore_index=True) if all_e else pd.DataFrame()
         return df_p, df_t, df_e
+
+    def load_player_matches(
+        self,
+        riot_id: str,
+        count: int = 20,
+        queues: list[int] | None = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Optional[str]]:
+        """
+        Descarga las últimas partidas de un jugador individual (sin intersección grupal).
+        Retorna (df_p, df_t, df_e, puuid) con los 10 participantes de cada partida.
+        """
+        if "#" not in riot_id:
+            raise ValueError("El Riot ID debe tener el formato GameName#TAG")
+        game_name, tag_line = [part.strip() for part in riot_id.split("#", 1)]
+        puuid = self.get_puuid(game_name, tag_line)
+        if not puuid:
+            logger.error(f"No se encontró PUUID para {riot_id}")
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), None
+
+        queue_list = queues if (queues and len(queues) > 0) else [None]
+        match_ids_ordered: list[str] = []
+        seen_ids: set[str] = set()
+        per_queue_count = min(100, max(1, count))
+
+        for q in queue_list:
+            q_param = q if q != 0 else None
+            ids = self.get_match_ids_by_puuid(puuid, count=per_queue_count, queue=q_param)
+            for mid in ids:
+                if mid not in seen_ids:
+                    seen_ids.add(mid)
+                    match_ids_ordered.append(mid)
+
+        match_ids = match_ids_ordered[:count]
+        logger.info(f"Descargando {len(match_ids)} partidas individuales para {riot_id}...")
+
+        all_p, all_t, all_e = [], [], []
+        if match_ids:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+                future_to_mid = {executor.submit(self.load_single_match_by_id, mid): mid for mid in match_ids}
+                for future in concurrent.futures.as_completed(future_to_mid):
+                    mid = future_to_mid[future]
+                    try:
+                        p, t, e = future.result(timeout=30)
+                        if not p.empty:
+                            # Ignorar modos sin roles reales (ARAM/Arena) solo si no hay teamPosition en ningún jugador
+                            all_p.append(p)
+                        if not t.empty:
+                            all_t.append(t)
+                        if not e.empty:
+                            all_e.append(e)
+                    except Exception as exc:
+                        logger.error(f"Error cargando match {mid}: {exc}")
+
+        df_p = pd.concat(all_p, ignore_index=True) if all_p else pd.DataFrame()
+        df_t = pd.concat(all_t, ignore_index=True) if all_t else pd.DataFrame()
+        df_e = pd.concat(all_e, ignore_index=True) if all_e else pd.DataFrame()
+        return df_p, df_t, df_e, puuid
+
+    def load_multi_player_matches(
+        self,
+        accounts: list[tuple[str, str]],
+        count_per_account: int = 20,
+        queues: list[int] | None = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str]]:
+        """
+        Descarga y combina partidas individuales de múltiples cuentas del mismo jugador
+        (ej. LAS + BR), deduplicando por match_id.
+        """
+        all_p, all_t, all_e = [], [], []
+        puuids: list[str] = []
+
+        for rid, plat in accounts:
+            sub_client = MatchV5Client(api_key=self.api_key, platform=plat)
+            p, t, e, pid = sub_client.load_player_matches(rid, count=count_per_account, queues=queues)
+            if pid:
+                puuids.append(pid)
+            if not p.empty:
+                all_p.append(p)
+            if not t.empty:
+                all_t.append(t)
+            if not e.empty:
+                all_e.append(e)
+
+        def _dedup_concat(dfs: list[pd.DataFrame], cols: list[str]) -> pd.DataFrame:
+            if not dfs:
+                return pd.DataFrame()
+            out = pd.concat(dfs, ignore_index=True)
+            present = [c for c in cols if c in out.columns]
+            return out.drop_duplicates(subset=present, keep="last") if present else out
+
+        df_p = _dedup_concat(all_p, ["match_id", "participant_id"])
+        df_t = _dedup_concat(all_t, ["match_id", "participant_id", "timestamp_ms", "timestamp"])
+        df_e = _dedup_concat(all_e, ["match_id", "timestamp_ms", "timestamp", "event_type", "participant_id", "victim_id"])
+        return df_p, df_t, df_e, puuids
+
+    def save_player_matches_to_local(
+        self,
+        riot_id: str,
+        df_p: pd.DataFrame,
+        df_t: pd.DataFrame,
+        df_e: pd.DataFrame,
+        puuid: Optional[str] = None,
+        puuids: Optional[list[str]] = None,
+        historical_names: Optional[list[str]] = None,
+    ) -> Path:
+        """Guarda/fusiona partidas del jugador en data/processed/players/<slug>/."""
+        slug = player_slug(riot_id)
+        pdir = config.DATA_PROCESSED_DIR / "players" / slug
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        # Merge incremental con cache local previo si existe
+        def _merge_save(df_new: pd.DataFrame, path: Path, dedup_cols: list[str]) -> pd.DataFrame:
+            if path.exists():
+                try:
+                    df_old = pd.read_parquet(path)
+                    if not df_new.empty:
+                        df_out = pd.concat([df_old, df_new], ignore_index=True)
+                        cols_present = [c for c in dedup_cols if c in df_out.columns]
+                        if cols_present:
+                            df_out = df_out.drop_duplicates(subset=cols_present, keep="last")
+                    else:
+                        df_out = df_old
+                except Exception:
+                    df_out = df_new
+            else:
+                df_out = df_new
+            if not df_out.empty:
+                df_out.to_parquet(path, index=False)
+            return df_out
+
+        df_p_all = _merge_save(df_p, pdir / "participants.parquet", ["match_id", "participant_id"])
+        _merge_save(df_t, pdir / "timeline.parquet", ["match_id", "participant_id", "timestamp_ms", "timestamp"])
+        _merge_save(df_e, pdir / "events.parquet", ["match_id", "timestamp_ms", "timestamp", "event_type", "participant_id", "victim_id"])
+
+        puuids_list = list(dict.fromkeys(([puuid] if puuid else []) + (puuids or [])))
+        meta = {
+            "riot_id": riot_id,
+            "platform": self.platform,
+            "region": self.region,
+            "puuid": puuids_list[0] if puuids_list else "",
+            "puuids": puuids_list,
+            "historical_names": historical_names or [],
+            "n_matches": int(df_p_all["match_id"].nunique()) if not df_p_all.empty and "match_id" in df_p_all.columns else 0,
+            "updated_at": pd.Timestamp.now().isoformat(),
+        }
+        (pdir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        return pdir
+
+    def load_player_matches_from_local(self, riot_id: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+        """Carga partidas individuales cacheadas localmente desde data/processed/players/<slug>/."""
+        slug = player_slug(riot_id)
+        pdir = config.DATA_PROCESSED_DIR / "players" / slug
+        p_path = pdir / "participants.parquet"
+        t_path = pdir / "timeline.parquet"
+        e_path = pdir / "events.parquet"
+        meta_path = pdir / "meta.json"
+
+        meta = {}
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+
+        if not p_path.exists():
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), meta
+
+        try:
+            df_p = pd.read_parquet(p_path)
+            df_t = pd.read_parquet(t_path) if t_path.exists() else pd.DataFrame()
+            df_e = pd.read_parquet(e_path) if e_path.exists() else pd.DataFrame()
+
+            for df_x in (df_t, df_e):
+                if not df_x.empty:
+                    if "timestamp_ms" in df_x.columns and "timestamp" not in df_x.columns:
+                        df_x.rename(columns={"timestamp_ms": "timestamp"}, inplace=True)
+                    if "timestamp_min" not in df_x.columns and "timestamp" in df_x.columns:
+                        df_x["timestamp_min"] = df_x["timestamp"] / 60_000.0
+
+            return df_p, df_t, df_e, meta
+        except Exception as e:
+            logger.error(f"Error cargando partidas locales de {riot_id}: {e}")
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), meta
 
     def save_team_matches_to_local(
         self, df_p: pd.DataFrame, df_t: pd.DataFrame, df_e: pd.DataFrame
@@ -632,6 +870,8 @@ def normalize_match(raw: dict) -> pd.DataFrame:
             "duration_minutes": duration_min,
             "result": p.get("win", False),
             "is_custom": is_custom,
+            "queue_id": info.get("queueId", 0),
+            "game_creation": info.get("gameCreation", 0),
             "first_blood": first_blood,
         }
         rows.append(row)

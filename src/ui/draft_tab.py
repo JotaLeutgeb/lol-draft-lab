@@ -8,6 +8,64 @@ import requests
 
 from src.draft_engine import DraftEngine, DraftState, normalize_champ
 
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_pick_order_map(
+    _engine: DraftEngine,
+    leagues_key: tuple[str, ...],
+    patches_key: tuple[str, ...],
+) -> dict[tuple[str, str], dict]:
+    return _engine.get_pick_order_stats_map(
+        list(leagues_key),
+        patch=list(patches_key) if patches_key else None,
+    )
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_timeline_picks(
+    _engine: DraftEngine,
+    blue_items: tuple[tuple[str, Optional[str]], ...],
+    red_items: tuple[tuple[str, Optional[str]], ...],
+    first_pick_side: str,
+    leagues_key: tuple[str, ...],
+    patches_key: tuple[str, ...],
+) -> list[dict]:
+    st_obj = DraftState(blue_picks=dict(blue_items), red_picks=dict(red_items))
+    return _engine.predict_timeline_picks(
+        state=st_obj,
+        first_pick_side=first_pick_side,
+        leagues=list(leagues_key),
+        patch=list(patches_key) if patches_key else None,
+    )
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_draft_query(
+    _engine: DraftEngine,
+    blue_items: tuple[tuple[str, Optional[str]], ...],
+    red_items: tuple[tuple[str, Optional[str]], ...],
+    blue_bans: tuple[Optional[str], ...],
+    red_bans: tuple[Optional[str], ...],
+    our_side: str,
+    leagues_key: tuple[str, ...],
+    patches_key: tuple[str, ...],
+):
+    st_obj = DraftState(
+        blue_picks=dict(blue_items),
+        red_picks=dict(red_items),
+        blue_bans=list(blue_bans),
+        red_bans=list(red_bans),
+    )
+    return _engine.query(
+        state=st_obj,
+        our_side=our_side,
+        leagues=list(leagues_key),
+        patch=list(patches_key) if patches_key else None,
+        patch_tolerance=1,
+        min_games=3,
+        top_n=10,
+    )
+
 ROLE_ORDER  = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 ROLE_ICONS  = {"TOP": "🛡️", "JUNGLE": "🌿", "MID": "⚡", "BOT": "🏹", "SUPPORT": "💎"}
 QUALITY_LEAGUES = ["LCK", "LPL", "LCS", "LEC", "CBLOL", "LCP", "WLDs", "MSI", "FST"]
@@ -283,11 +341,13 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
     )
     
     with st.container():
-        timeline_data = engine.predict_timeline_picks(
-            state=state,
-            first_pick_side=first_pick_side,
-            leagues=st.session_state.draft_leagues,
-            patch=patch_filter
+        timeline_data = _cached_timeline_picks(
+            engine,
+            tuple(state.blue_picks.items()),
+            tuple(state.red_picks.items()),
+            first_pick_side,
+            tuple(sorted(st.session_state.draft_leagues)),
+            tuple(patch_filter) if patch_filter else (),
         )
         if timeline_data:
             cols = st.columns(10)
@@ -438,16 +498,21 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
         st.info("Asigná al menos un pick o ban para ver el análisis contextual.", icon="🎯")
         return
 
+    leagues_key = tuple(sorted(leagues))
+    patches_key = tuple(patch_filter) if patch_filter else ()
+
     with st.spinner("Consultando base de datos pro..."):
-        result = engine.query(
-            state=state,
-            our_side=our_side,
-            leagues=leagues,
-            patch=patch_filter,
-            patch_tolerance=1,
-            min_games=3,
-            top_n=10,
+        result = _cached_draft_query(
+            engine,
+            tuple(state.blue_picks.items()),
+            tuple(state.red_picks.items()),
+            tuple(state.blue_bans),
+            tuple(state.red_bans),
+            our_side,
+            leagues_key,
+            patches_key,
         )
+        pick_order_map = _cached_pick_order_map(engine, leagues_key, patches_key)
 
     # KPIs
     k1, k2, k3, k4 = st.columns(4)
@@ -485,7 +550,7 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
             if not blue_selected:
                 st.caption("Sin picks seleccionados en Blue Side.")
             for r, champ in blue_selected.items():
-                stats = engine.get_champion_pick_order_stats(champ, r, leagues, patch=patch_filter)
+                stats = pick_order_map.get((normalize_champ(champ).lower(), r))
                 if stats:
                     wr_blind = stats["win_rate_blind"]
                     n_b = stats["n_blind"]
@@ -523,7 +588,7 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
             if not red_selected:
                 st.caption("Sin picks seleccionados en Red Side.")
             for r, champ in red_selected.items():
-                stats = engine.get_champion_pick_order_stats(champ, r, leagues, patch=patch_filter)
+                stats = pick_order_map.get((normalize_champ(champ).lower(), r))
                 if stats:
                     wr_blind = stats["win_rate_blind"]
                     n_b = stats["n_blind"]
@@ -596,8 +661,8 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
                     champ_url = _champ_icon_url(s.champion, dd_ver)
                     top_lg = max(s.leagues, key=s.leagues.get, default="") if s.leagues else ""
                     
-                    blind_stats = engine.get_champion_pick_order_stats(s.champion, role, leagues, patch=patch_filter)
-                    blind_wr_str = f"{blind_stats['win_rate_blind']*100:.0f}%" if (blind_stats and "win_rate_blind" in blind_stats and blind_stats['n_blind'] > 0) else "—"
+                    blind_stats = pick_order_map.get((normalize_champ(s.champion).lower(), role))
+                    blind_wr_str = f"{blind_stats['win_rate_blind']*100:.0f}%" if (blind_stats and blind_stats['n_blind'] > 0) else "—"
                     
                     scroll_html += (
                         f'<div style="display:flex;align-items:center;gap:8px;'
@@ -655,8 +720,8 @@ def render_draft_tab(engine: DraftEngine, dd_ver: str):
                     champ_url = _champ_icon_url(cp.champion, dd_ver)
                     top_lg = max(cp.leagues, key=cp.leagues.get, default="") if cp.leagues else ""
                     
-                    blind_stats = engine.get_champion_pick_order_stats(cp.champion, role, leagues, patch=patch_filter)
-                    blind_wr_str = f"{blind_stats['win_rate_blind']*100:.0f}%" if (blind_stats and "win_rate_blind" in blind_stats and blind_stats['n_blind'] > 0) else "—"
+                    blind_stats = pick_order_map.get((normalize_champ(cp.champion).lower(), role))
+                    blind_wr_str = f"{blind_stats['win_rate_blind']*100:.0f}%" if (blind_stats and blind_stats['n_blind'] > 0) else "—"
                     
                     scroll_html += (
                         f'<div style="display:flex;align-items:center;gap:8px;'

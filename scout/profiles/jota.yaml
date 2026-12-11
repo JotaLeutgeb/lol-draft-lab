@@ -6,10 +6,10 @@
 # ─────────────────────────────────────────────
 
 # Riot ID del jugador (GameName#TAG)
-riot_id: "AEVI Jöta#jjjjj"
+riot_id: "Wü Wei#jjjjj"
 
 # Nombre de visualización en el dashboard
-display_name: "Jöta"
+display_name: "Wü Wei"
 
 # Rol principal (TOP | JUNGLE | MID | BOT | SUPPORT)
 primary_role: "JUNGLE"
@@ -20,7 +20,7 @@ secondary_roles: []
 
 # Nombres históricos/alias (para partidas con nombres anteriores)
 # Solo el GameName, sin el #TAG
-historical_names: ["Jöta"]
+historical_names: ["Joao caçador", "AEVI Jöta", "Jöta"]
 
 # Configuración de API
 platform: "la2"    # Plataforma (la1=LAN, la2=LAS, br1=BR, na1=NA, euw1=EUW, kr=KR)

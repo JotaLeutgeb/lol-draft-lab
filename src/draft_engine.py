@@ -169,7 +169,7 @@ class DraftEngine:
 
         df = pd.read_parquet(self.parquet_path)
 
-        # Normalizar nombres de campeones en todas las columnas de picks y bans
+        # Normalizar nombres de campeones y precomputar columnas lowercase + blind/counter
         champ_cols = (
             ROLE_COLS["blue"] + ROLE_COLS["red"] +
             BAN_COLS["blue"] + BAN_COLS["red"] +
@@ -177,7 +177,13 @@ class DraftEngine:
         )
         for col in champ_cols:
             if col in df.columns:
-                df[col] = df[col].apply(lambda x: normalize_champ(x) if pd.notna(x) else None)
+                s = df[col].where(df[col].notna(), None)
+                s = s.map(lambda x: normalize_champ(x) if x is not None else None)
+                df[col] = s
+                df[f"_lc_{col}"] = s.str.lower() if hasattr(s, "str") else None
+
+        df["_lc_winner"] = df["winner"].astype(str).str.lower() if "winner" in df.columns else ""
+        self._precompute_pick_order_cols(df)
 
         self._df = df
         logger.info(
@@ -186,6 +192,32 @@ class DraftEngine:
             f"Patches: {sorted(df['patch'].unique())}"
         )
         return True
+
+    def _precompute_pick_order_cols(self, df: pd.DataFrame) -> None:
+        """Precomputa turnos (1..10) y flags Blind/Counter por (side, role) una sola vez."""
+        blue_turns = {1: 1, 2: 4, 3: 5, 4: 8, 5: 9}
+        red_turns = {1: 2, 2: 3, 3: 6, 4: 7, 5: 10}
+        turn_maps = {"blue": blue_turns, "red": red_turns}
+
+        for side in ("blue", "red"):
+            seq_cols = [f"_lc_{side}_pick{i}" for i in range(1, 6)]
+            tmap = turn_maps[side]
+            for role in ROLE_ORDER:
+                rc = f"_lc_{ROLE_TO_COL[side][role]}"
+                turn_s = pd.Series(pd.NA, index=df.index, dtype="Int64")
+                if rc in df.columns:
+                    for i, sc in enumerate(seq_cols, start=1):
+                        if sc in df.columns:
+                            hit = turn_s.isna() & df[rc].notna() & (df[rc] == df[sc])
+                            turn_s = turn_s.mask(hit, tmap[i])
+                df[f"_turn_{side}_{role}"] = turn_s
+
+        for role in ROLE_ORDER:
+            tb = df[f"_turn_blue_{role}"]
+            tr = df[f"_turn_red_{role}"]
+            both = tb.notna() & tr.notna()
+            df[f"_is_counter_blue_{role}"] = (both & (tb > tr)).fillna(False)
+            df[f"_is_counter_red_{role}"] = (both & (tr > tb)).fillna(False)
 
     @property
     def df(self) -> pd.DataFrame:
@@ -223,23 +255,23 @@ class DraftEngine:
         patch_tolerance: int = 1,
     ) -> pd.DataFrame:
         """
-        Filtra el dataframe base por ligas y patches.
-        patch_tolerance: cuántos patches adicionales hacia atrás incluir.
+        Filtra el dataframe base por ligas y patches sin copiar innecesariamente toda la tabla.
         """
-        df = self.df.copy()
+        df = self.df
+        mask = pd.Series(True, index=df.index)
 
-        # Filtro de ligas
         if leagues:
-            df = df[df["league"].isin(leagues)]
+            mask &= df["league"].isin(leagues)
 
-        # Filtro de patches (con tolerancia ±N patches)
         if patches:
             target_patches = set()
             for p in patches:
-                target_patches.update(_expand_patch_range(p, patch_tolerance))
-            df = df[df["patch"].isin(target_patches)]
+                res = _expand_patch_range(p, patch_tolerance)
+                if res:
+                    target_patches.update(res)
+            mask &= df["patch"].isin(target_patches)
 
-        return df
+        return df[mask]
 
     def predict_timeline_picks(
         self,
@@ -257,8 +289,8 @@ class DraftEngine:
             return []
 
         # 1. Filtro base de ligas y parches
-        patches = _expand_patch_range(patch, patch_tolerance) if patch else None
-        df_base = self._filter_base(leagues, patches, patch_tolerance)
+        patches_list = [patch] if isinstance(patch, str) else patch
+        df_base = self._filter_base(leagues, patches_list, patch_tolerance)
         if df_base.empty:
             return []
 
@@ -267,28 +299,28 @@ class DraftEngine:
         red_active = [(r, c) for r, c in state.red_picks.items() if c]
 
         # 3. Filtrar el dataframe para que coincida con los campeones asignados hasta ahora (Side-agnóstico dentro de cada lado)
-        df_matched = df_base.copy()
-        
-        # Para el Blue Side
-        for r, champ in blue_active:
-            blue_cols = ["blue_pick1", "blue_pick2", "blue_pick3", "blue_pick4", "blue_pick5"]
-            mask = pd.Series(False, index=df_matched.index)
-            for col_p in blue_cols:
-                if col_p in df_matched.columns:
-                    mask |= (df_matched[col_p].str.lower() == champ.lower())
-            df_matched = df_matched[mask]
+        mask_matched = pd.Series(True, index=df_base.index)
+        for _r, champ in blue_active:
+            c_low = champ.lower()
+            m_side = pd.Series(False, index=df_base.index)
+            for col_p in SEQ_PICK_COLS["blue"]:
+                lc = f"_lc_{col_p}"
+                if lc in df_base.columns:
+                    m_side |= (df_base[lc] == c_low)
+            mask_matched &= m_side
 
-        # Para el Red Side
-        for r, champ in red_active:
-            red_cols = ["red_pick1", "red_pick2", "red_pick3", "red_pick4", "red_pick5"]
-            mask = pd.Series(False, index=df_matched.index)
-            for col_p in red_cols:
-                if col_p in df_matched.columns:
-                    mask |= (df_matched[col_p].str.lower() == champ.lower())
-            df_matched = df_matched[mask]
+        for _r, champ in red_active:
+            c_low = champ.lower()
+            m_side = pd.Series(False, index=df_base.index)
+            for col_p in SEQ_PICK_COLS["red"]:
+                lc = f"_lc_{col_p}"
+                if lc in df_base.columns:
+                    m_side |= (df_base[lc] == c_low)
+            mask_matched &= m_side
 
+        df_matched = df_base[mask_matched]
         if len(df_matched) < 3:
-            df_matched = df_base.copy()
+            df_matched = df_base
 
         # Definir secuencia cronológica de slots según quién tiene First Pick
         if first_pick_side == "blue":
@@ -349,9 +381,10 @@ class DraftEngine:
                     if r_upper not in empty_roles:
                         continue
                     
-                    col_role = f"{side}_{r}"
-                    if col_role in df_matched.columns and col in df_matched.columns:
-                        matches = (df_matched[col].str.lower() == df_matched[col_role].str.lower()).sum()
+                    col_role = f"_lc_{side}_{r}"
+                    lc_col = f"_lc_{col}"
+                    if col_role in df_matched.columns and lc_col in df_matched.columns:
+                        matches = (df_matched[lc_col] == df_matched[col_role]).sum()
                         role_counts[r_upper] = float(matches)
                 
                 total_matches = sum(role_counts.values())
@@ -398,8 +431,8 @@ class DraftEngine:
             return _empty_result()
 
         # 1. Filtro base de ligas y parches
-        patches = _expand_patch_range(patch, patch_tolerance) if patch else None
-        df_base = self._filter_base(leagues, patches, patch_tolerance)
+        patches_list = [patch] if isinstance(patch, str) else patch
+        df_base = self._filter_base(leagues, patches_list, patch_tolerance)
 
         if df_base.empty:
             return _empty_result()
@@ -407,41 +440,41 @@ class DraftEngine:
         # 2. Match de draft state
         our_picks = state.known_picks(our_side)
         active_bans = [b.lower() for b in state.blue_bans + state.red_bans if b]
-        
-        mask_as_blue = pd.Series([True] * len(df_base), index=df_base.index)
-        mask_as_red  = pd.Series([True] * len(df_base), index=df_base.index)
+
+        mask_as_blue = pd.Series(True, index=df_base.index)
+        mask_as_red  = pd.Series(True, index=df_base.index)
 
         has_picks = False
         for role, champ in our_picks.items():
             has_picks = True
-            col_b = ROLE_TO_COL["blue"].get(role)
-            col_r = ROLE_TO_COL["red"].get(role)
-            if col_b and col_b in df_base.columns:
-                mask_as_blue &= df_base[col_b].str.lower() == champ.lower()
-            if col_r and col_r in df_base.columns:
-                mask_as_red &= df_base[col_r].str.lower() == champ.lower()
+            c_low = champ.lower()
+            col_b = f"_lc_{ROLE_TO_COL['blue'][role]}"
+            col_r = f"_lc_{ROLE_TO_COL['red'][role]}"
+            if col_b in df_base.columns:
+                mask_as_blue &= (df_base[col_b] == c_low)
+            if col_r in df_base.columns:
+                mask_as_red &= (df_base[col_r] == c_low)
 
         if not has_picks:
             if active_bans:
-                all_ban_cols = BAN_COLS["blue"] + BAN_COLS["red"]
+                all_ban_cols = [f"_lc_{c}" for c in BAN_COLS["blue"] + BAN_COLS["red"]]
                 ban_overlap_count = pd.Series(0, index=df_base.index)
                 for col in all_ban_cols:
                     if col in df_base.columns:
-                        ban_overlap_count += df_base[col].str.lower().isin(active_bans).astype(int)
+                        ban_overlap_count += df_base[col].isin(active_bans).astype(int)
                 df_matched = df_base[ban_overlap_count >= 1].copy()
                 if df_matched.empty or len(df_matched) < min_games:
-                    patches_wide = _expand_patch_range(patch, patch_tolerance + 2) if patch else None
-                    df_base_wide = self._filter_base(leagues, patches_wide, patch_tolerance + 2)
+                    df_base_wide = self._filter_base(leagues, patches_list, patch_tolerance + 2)
                     ban_overlap_count_w = pd.Series(0, index=df_base_wide.index)
                     for col in all_ban_cols:
                         if col in df_base_wide.columns:
-                            ban_overlap_count_w += df_base_wide[col].str.lower().isin(active_bans).astype(int)
+                            ban_overlap_count_w += df_base_wide[col].isin(active_bans).astype(int)
                     df_matched = df_base_wide[ban_overlap_count_w >= 1].copy()
                     if df_matched.empty:
                         df_matched = df_base_wide.copy()
             else:
                 df_matched = df_base.copy()
-                
+
             df_matched["matched_our_side"] = our_side
             df_matched["matched_rival_side"] = "red" if our_side == "blue" else "blue"
         else:
@@ -456,21 +489,17 @@ class DraftEngine:
             df_matched = pd.concat([df_as_blue, df_as_red]).drop_duplicates(subset=["gameid", "matched_our_side"])
 
             if df_matched.empty or len(df_matched) < min_games:
-                logger.info(
-                    f"Solo {len(df_matched)} partidas. Ampliando tolerancia de patch a {patch_tolerance + 2}."
-                )
-                patches_wide = _expand_patch_range(patch, patch_tolerance + 2) if patch else None
-                df_base_wide = self._filter_base(leagues, patches_wide, patch_tolerance + 2)
-                
-                mask_as_blue_w = pd.Series([True] * len(df_base_wide), index=df_base_wide.index)
-                mask_as_red_w  = pd.Series([True] * len(df_base_wide), index=df_base_wide.index)
+                df_base_wide = self._filter_base(leagues, patches_list, patch_tolerance + 2)
+                mask_as_blue_w = pd.Series(True, index=df_base_wide.index)
+                mask_as_red_w  = pd.Series(True, index=df_base_wide.index)
                 for role, champ in our_picks.items():
-                    col_b = ROLE_TO_COL["blue"].get(role)
-                    col_r = ROLE_TO_COL["red"].get(role)
-                    if col_b and col_b in df_base_wide.columns:
-                        mask_as_blue_w &= df_base_wide[col_b].str.lower() == champ.lower()
-                    if col_r and col_r in df_base_wide.columns:
-                        mask_as_red_w &= df_base_wide[col_r].str.lower() == champ.lower()
+                    c_low = champ.lower()
+                    col_b = f"_lc_{ROLE_TO_COL['blue'][role]}"
+                    col_r = f"_lc_{ROLE_TO_COL['red'][role]}"
+                    if col_b in df_base_wide.columns:
+                        mask_as_blue_w &= (df_base_wide[col_b] == c_low)
+                    if col_r in df_base_wide.columns:
+                        mask_as_red_w &= (df_base_wide[col_r] == c_low)
 
                 df_as_blue_w = df_base_wide[mask_as_blue_w].copy()
                 df_as_blue_w["matched_our_side"] = "blue"
@@ -526,6 +555,61 @@ class DraftEngine:
             patches_found=sorted(patches_found, reverse=True),
         )
 
+    def _aggregate_suggestions(
+        self,
+        df: pd.DataFrame,
+        roles: list[str],
+        col_prefix: str,
+        side_col: str,
+        top_n: int,
+        ignored_champs: set[str],
+        cls,
+    ) -> dict[str, list]:
+        """Agregación vectorizada para counter_picks y next_picks (sin groupby loops en Python)."""
+        result: dict[str, list] = {}
+        if df.empty:
+            for r in roles:
+                result[r] = []
+            return result
+
+        win_flag = (df["_lc_winner"] == df[side_col].str.lower()).astype(int)
+        for role in roles:
+            col = f"{col_prefix}_{role}"
+            if col not in df.columns:
+                result[role] = []
+                continue
+            valid_mask = df[col].notna()
+            if ignored_champs:
+                valid_mask &= ~df[col].str.lower().isin(ignored_champs)
+            sub = df.loc[valid_mask, [col, "league"]].copy()
+            if sub.empty:
+                result[role] = []
+                continue
+            sub["_win"] = win_flag.loc[valid_mask]
+
+            agg = sub.groupby(col, sort=False).agg(n_games=(col, "count"), wins=("_win", "sum"))
+            agg["win_rate"] = agg["wins"] / agg["n_games"]
+            agg = agg.sort_values(["n_games", "win_rate"], ascending=[False, False]).head(top_n)
+
+            top_champs = set(agg.index)
+            lg_sub = sub[sub[col].isin(top_champs)]
+            lg_grp = lg_sub.groupby([col, "league"], sort=False).size()
+            lg_map: dict[str, dict[str, int]] = {}
+            for (ch, lg), cnt in lg_grp.items():
+                lg_map.setdefault(ch, {})[lg] = int(cnt)
+
+            result[role] = [
+                cls(
+                    champion=ch,
+                    role=role,
+                    win_rate=float(row["win_rate"]),
+                    n_games=int(row["n_games"]),
+                    leagues=lg_map.get(ch, {}),
+                )
+                for ch, row in agg.iterrows()
+            ]
+        return result
+
     def _build_counter_picks(
         self,
         df: pd.DataFrame,
@@ -533,32 +617,11 @@ class DraftEngine:
         ignore_roles: list[str] = [],
         ignored_champs: set[str] = set(),
     ) -> dict[str, list[CounterSuggestion]]:
-        """Extrae los picks más frecuentes del rival agrupados por línea con WR (filtrando ignorados)."""
-        result: dict[str, list[CounterSuggestion]] = {}
-        for role in ROLE_ORDER:
-            if role in ignore_roles:
-                continue
-            col = f"rival_{role}"
-            if col not in df.columns:
-                result[role] = []
-                continue
-            sub = df[df[col].notna()]
-            suggestions = []
-            for champ, grp in sub.groupby(col):
-                if champ.lower() in ignored_champs:
-                    continue
-                wins = (grp["winner"].str.lower() == grp["matched_rival_side"].str.lower()).sum()
-                wr   = wins / len(grp) if len(grp) > 0 else 0.0
-                suggestions.append(CounterSuggestion(
-                    champion=champ,
-                    role=role,
-                    win_rate=wr,
-                    n_games=len(grp),
-                    leagues=grp["league"].value_counts().to_dict(),
-                ))
-            suggestions.sort(key=lambda x: (x.n_games, x.win_rate), reverse=True)
-            result[role] = suggestions[:top_n]
-        return result
+        """Extrae los picks más frecuentes del rival agrupados por línea con WR (vectorizado)."""
+        roles = [r for r in ROLE_ORDER if r not in ignore_roles]
+        return self._aggregate_suggestions(
+            df, roles, "rival", "matched_rival_side", top_n, ignored_champs, CounterSuggestion
+        )
 
     def _build_next_picks(
         self,
@@ -567,34 +630,10 @@ class DraftEngine:
         top_n: int = 10,
         ignored_champs: set[str] = set(),
     ) -> dict[str, list[PickSuggestion]]:
-        """Para cada línea vacía, retorna los picks más frecuentes con WR (filtrando ignorados)."""
-        result: dict[str, list[PickSuggestion]] = {}
-
-        for role in empty_roles:
-            col = f"our_{role}"
-            if col not in df.columns:
-                result[role] = []
-                continue
-
-            suggestions = []
-            sub = df[df[col].notna()]
-            for champ, grp in sub.groupby(col):
-                if champ.lower() in ignored_champs:
-                    continue
-                wins = (grp["winner"].str.lower() == grp["matched_our_side"].str.lower()).sum()
-                wr   = wins / len(grp) if len(grp) > 0 else 0.0
-                suggestions.append(PickSuggestion(
-                    champion=champ,
-                    role=role,
-                    win_rate=wr,
-                    n_games=len(grp),
-                    leagues=grp["league"].value_counts().to_dict(),
-                ))
-
-            suggestions.sort(key=lambda x: (x.n_games, x.win_rate), reverse=True)
-            result[role] = suggestions[:top_n]
-
-        return result
+        """Para cada línea vacía, retorna los picks más frecuentes con WR (vectorizado)."""
+        return self._aggregate_suggestions(
+            df, empty_roles, "our", "matched_our_side", top_n, ignored_champs, PickSuggestion
+        )
 
 
 
@@ -653,97 +692,131 @@ class DraftEngine:
             "presence":  (picked.sum() + banned.sum()) / total if total > 0 else 0.0,
         }
 
+    def get_pick_order_stats_map(
+        self,
+        leagues: list[str],
+        patch: str | list[str] | None = None,
+        patch_tolerance: int = 2,
+    ) -> dict[tuple[str, str], dict]:
+        """
+        Calcula Blind vs Counter en lote para TODOS los campeones y roles en una sola pasada vectorizada.
+        Clave de retorno: (champ_lower, role).
+        """
+        if not self.is_ready():
+            return {}
+
+        patches_list = [patch] if isinstance(patch, str) else patch
+        df = self._filter_base(leagues, patches_list, patch_tolerance)
+        if df.empty:
+            return {}
+
+        stats_map: dict[tuple[str, str], dict] = {}
+        win_b = (df["_lc_winner"] == "blue")
+        win_r = (df["_lc_winner"] == "red")
+
+        for role in ROLE_ORDER:
+            bc_lc = f"_lc_{ROLE_TO_COL['blue'][role]}"
+            rc_lc = f"_lc_{ROLE_TO_COL['red'][role]}"
+            bc_raw = ROLE_TO_COL["blue"][role]
+            rc_raw = ROLE_TO_COL["red"][role]
+
+            parts = []
+            if bc_lc in df.columns:
+                mb = df[bc_lc].notna()
+                if mb.any():
+                    parts.append(pd.DataFrame({
+                        "champ_lc": df.loc[mb, bc_lc],
+                        "champ": df.loc[mb, bc_raw],
+                        "win": win_b.loc[mb].astype(int),
+                        "is_counter": df.loc[mb, f"_is_counter_blue_{role}"].astype(int),
+                    }))
+            if rc_lc in df.columns:
+                mr = df[rc_lc].notna()
+                if mr.any():
+                    parts.append(pd.DataFrame({
+                        "champ_lc": df.loc[mr, rc_lc],
+                        "champ": df.loc[mr, rc_raw],
+                        "win": win_r.loc[mr].astype(int),
+                        "is_counter": df.loc[mr, f"_is_counter_red_{role}"].astype(int),
+                    }))
+
+            if not parts:
+                continue
+
+            combined = pd.concat(parts, ignore_index=True)
+            combined["blind"] = 1 - combined["is_counter"]
+            combined["blind_win"] = combined["win"] * combined["blind"]
+            combined["counter_win"] = combined["win"] * combined["is_counter"]
+
+            agg = combined.groupby("champ_lc", sort=False).agg(
+                champion=("champ", "first"),
+                total_games=("win", "count"),
+                n_blind=("blind", "sum"),
+                n_counter=("is_counter", "sum"),
+                blind_wins=("blind_win", "sum"),
+                counter_wins=("counter_win", "sum"),
+            )
+
+            for champ_lc, row in agg.iterrows():
+                total = int(row["total_games"])
+                nb = int(row["n_blind"])
+                nc = int(row["n_counter"])
+                stats_map[(str(champ_lc), role)] = {
+                    "champion": str(row["champion"]),
+                    "role": role,
+                    "total_games": total,
+                    "n_blind": nb,
+                    "n_counter": nc,
+                    "blind_rate": nb / total if total > 0 else 0.0,
+                    "counter_rate": nc / total if total > 0 else 0.0,
+                    "win_rate_blind": float(row["blind_wins"]) / nb if nb > 0 else 0.0,
+                    "win_rate_counter": float(row["counter_wins"]) / nc if nc > 0 else 0.0,
+                }
+
+        return stats_map
+
     def get_champion_pick_order_stats(
         self,
         champion: str,
         role: str,
         leagues: list[str],
-        patch: str | None = None,
+        patch: str | list[str] | None = None,
         patch_tolerance: int = 2,
     ) -> dict:
         """
-        Calcula estadísticas avanzadas del campeón según el orden de pick (Blind vs Counter) en un rol dado.
+        Calcula estadísticas del campeón según orden de pick (Blind vs Counter) de forma vectorizada.
         """
         if not self.is_ready():
             return {}
 
-        patches = _expand_patch_range(patch, patch_tolerance) if patch else None
-        df = self._filter_base(leagues, patches, patch_tolerance)
-        total = len(df)
-        if total == 0:
+        patches_list = [patch] if isinstance(patch, str) else patch
+        df = self._filter_base(leagues, patches_list, patch_tolerance)
+        if df.empty:
             return {}
 
         champ_norm = normalize_champ(champion)
+        c_low = champ_norm.lower()
+        bc_lc = f"_lc_{ROLE_TO_COL['blue'].get(role, '')}"
+        rc_lc = f"_lc_{ROLE_TO_COL['red'].get(role, '')}"
 
-        blue_col = ROLE_TO_COL["blue"].get(role)
-        red_col = ROLE_TO_COL["red"].get(role)
+        mb = (df[bc_lc] == c_low) if bc_lc in df.columns else pd.Series(False, index=df.index)
+        mr = (df[rc_lc] == c_low) if rc_lc in df.columns else pd.Series(False, index=df.index)
 
-        records = []
-
-        # Mapeos de turnos globales de selección (1 a 10)
-        # Blue picks: p1 (Turno 1), p2 (Turno 4), p3 (Turno 5), p4 (Turno 8), p5 (Turno 9)
-        # Red picks:  p1 (Turno 2), p2 (Turno 3), p3 (Turno 6), p4 (Turno 7), p5 (Turno 10)
-        blue_turns = {1: 1, 2: 4, 3: 5, 4: 8, 5: 9}
-        red_turns  = {1: 2, 2: 3, 3: 6, 4: 7, 5: 10}
-
-        for _, row in df.iterrows():
-            side = None
-            if blue_col and blue_col in row and str(row[blue_col]).lower() == champ_norm.lower():
-                side = "blue"
-            elif red_col and red_col in row and str(row[red_col]).lower() == champ_norm.lower():
-                side = "red"
-
-            if side is None:
-                continue
-
-            rival_side = "red" if side == "blue" else "blue"
-            winner = str(row["winner"]).lower()
-            is_win = (winner == side)
-
-            # Buscar en qué pick secuencial fue elegido nuestro champion y el rival
-            our_champ = champ_norm
-            rival_champ = row[f"{rival_side}_{role.lower()}"] if f"{rival_side}_{role.lower()}" in row else None
-
-            # Secuencias de picks de cada equipo
-            our_seq = [row[f"{side}_pick{i}"] for i in range(1, 6) if f"{side}_pick{i}" in row]
-            rival_seq = [row[f"{rival_side}_pick{i}"] for i in range(1, 6) if f"{rival_side}_pick{i}" in row]
-
-            try:
-                our_pick_idx = our_seq.index(our_champ) + 1
-                our_turn = blue_turns[our_pick_idx] if side == "blue" else red_turns[our_pick_idx]
-            except ValueError:
-                our_turn = None
-
-            try:
-                rival_pick_idx = rival_seq.index(rival_champ) + 1 if rival_champ and rival_champ in rival_seq else None
-                rival_turn = (blue_turns[rival_pick_idx] if rival_side == "blue" else red_turns[rival_pick_idx]) if rival_pick_idx else None
-            except ValueError:
-                rival_turn = None
-
-            # Determinar Blind vs Counter
-            if our_turn is not None and rival_turn is not None:
-                is_counter = (our_turn > rival_turn)
-            else:
-                is_counter = False
-
-            records.append({
-                "win": is_win,
-                "is_counter": is_counter,
-                "turn": our_turn,
-            })
-
-        if not records:
+        n_b_rows = int(mb.sum())
+        n_r_rows = int(mr.sum())
+        total_picked = n_b_rows + n_r_rows
+        if total_picked == 0:
             return {}
 
-        total_picked = len(records)
-        blind_records = [r for r in records if not r["is_counter"]]
-        counter_records = [r for r in records if r["is_counter"]]
+        is_counter_b = df.loc[mb, f"_is_counter_blue_{role}"] if n_b_rows else pd.Series(dtype=bool)
+        is_counter_r = df.loc[mr, f"_is_counter_red_{role}"] if n_r_rows else pd.Series(dtype=bool)
+        win_b = (df.loc[mb, "_lc_winner"] == "blue") if n_b_rows else pd.Series(dtype=bool)
+        win_r = (df.loc[mr, "_lc_winner"] == "red") if n_r_rows else pd.Series(dtype=bool)
 
-        n_blind = len(blind_records)
-        n_counter = len(counter_records)
-
-        wr_blind = sum(r["win"] for r in blind_records) / n_blind if n_blind > 0 else 0.0
-        wr_counter = sum(r["win"] for r in counter_records) / n_counter if n_counter > 0 else 0.0
+        n_counter = int(is_counter_b.sum()) + int(is_counter_r.sum())
+        n_blind = total_picked - n_counter
+        blind_wins = int((win_b & ~is_counter_b).sum()) + int((win_r & ~is_counter_r).sum())
+        counter_wins = int((win_b & is_counter_b).sum()) + int((win_r & is_counter_r).sum())
 
         return {
             "champion": champ_norm,
@@ -753,8 +826,8 @@ class DraftEngine:
             "n_counter": n_counter,
             "blind_rate": n_blind / total_picked,
             "counter_rate": n_counter / total_picked,
-            "win_rate_blind": wr_blind,
-            "win_rate_counter": wr_counter,
+            "win_rate_blind": blind_wins / n_blind if n_blind > 0 else 0.0,
+            "win_rate_counter": counter_wins / n_counter if n_counter > 0 else 0.0,
         }
 
     def get_champion_matchup_stats(
@@ -763,7 +836,7 @@ class DraftEngine:
         rival_champion: str | None,
         role: str,
         leagues: list[str],
-        patch: str | None = None,
+        patch: str | list[str] | None = None,
         patch_tolerance: int = 3,
     ) -> dict:
         """
@@ -778,31 +851,28 @@ class DraftEngine:
         if not rival_norm:
             return {"win_rate": None, "n_games": 0}
 
-        patches = _expand_patch_range(patch, patch_tolerance) if patch else None
-        df = self._filter_base(leagues, patches, patch_tolerance)
-        total = len(df)
-        if total == 0:
+        patches_list = [patch] if isinstance(patch, str) else patch
+        df = self._filter_base(leagues, patches_list, patch_tolerance)
+        if df.empty:
             return {"win_rate": None, "n_games": 0}
 
-        blue_col = ROLE_TO_COL["blue"].get(role)
-        red_col = ROLE_TO_COL["red"].get(role)
-
-        if not blue_col or not red_col:
+        bc_lc = f"_lc_{ROLE_TO_COL['blue'].get(role, '')}"
+        rc_lc = f"_lc_{ROLE_TO_COL['red'].get(role, '')}"
+        if bc_lc not in df.columns or rc_lc not in df.columns:
             return {"win_rate": None, "n_games": 0}
 
-        # Filtrar partidas donde blue == champ y red == rival, o red == champ y blue == rival
-        cond1 = (df[blue_col].str.lower() == champ_norm.lower()) & (df[red_col].str.lower() == rival_norm.lower())
-        cond2 = (df[red_col].str.lower() == champ_norm.lower()) & (df[blue_col].str.lower() == rival_norm.lower())
+        c_low, r_low = champ_norm.lower(), rival_norm.lower()
+        cond1 = (df[bc_lc] == c_low) & (df[rc_lc] == r_low)
+        cond2 = (df[rc_lc] == c_low) & (df[bc_lc] == r_low)
 
-        sub_df1 = df[cond1]
-        sub_df2 = df[cond2]
-
-        n_games = len(sub_df1) + len(sub_df2)
+        n1 = int(cond1.sum())
+        n2 = int(cond2.sum())
+        n_games = n1 + n2
         if n_games == 0:
             return {"win_rate": None, "n_games": 0}
 
-        wins_blue = (sub_df1["winner"].str.lower() == "blue").sum()
-        wins_red = (sub_df2["winner"].str.lower() == "red").sum()
+        wins_blue = int((df.loc[cond1, "_lc_winner"] == "blue").sum()) if n1 else 0
+        wins_red = int((df.loc[cond2, "_lc_winner"] == "red").sum()) if n2 else 0
         total_wins = wins_blue + wins_red
 
         return {
@@ -842,7 +912,7 @@ def _expand_patch_range(patch: str | list[str] | None, tolerance: int) -> list[s
 
 def _empty_result() -> DraftAnalysisResult:
     return DraftAnalysisResult(
-        counter_picks=[],
+        counter_picks={},
         next_picks={},
         n_matching_games=0,
         wr_compo_completa=None,

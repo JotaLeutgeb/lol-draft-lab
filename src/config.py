@@ -30,6 +30,13 @@ DEFAULT_QUEUE: int = 420
 # Equipo (Riot IDs configurados)
 # ──────────────────────────────────────────────
 
+# Cuentas principales para análisis individual
+PLAYER_ACCOUNTS: list[dict] = [
+    {"riot_id": "Wü Wei#jjjjj", "platform": "la2", "label": "Wü Wei#jjjjj (LAS)"},
+    {"riot_id": "Joao caçador#selva", "platform": "br1", "label": "Joao caçador#selva (BR)"},
+]
+PLAYER_HISTORICAL_NAMES: list[str] = ["Wü Wei", "Joao caçador", "AEVI Jöta", "Jöta"]
+
 # Lista de jugadores del equipo. Estructura: {"role": "...", "riot_id": "GameName#TAG", "display_name": "..."}
 TEAM_PLAYERS: list[dict] = [
     {
@@ -41,9 +48,9 @@ TEAM_PLAYERS: list[dict] = [
     },
     {
         "role": "JUNGLE",
-        "riot_id": "Jöta#ZAC",
-        "display_name": "Jöta",
-        "accounts": ["Jöta#ZAC", "AEVI Jöta#jjjjj"],
+        "riot_id": "Wü Wei#jjjjj",
+        "display_name": "Wü Wei",
+        "accounts": ["Wü Wei#jjjjj", "Joao caçador#selva", "AEVI Jöta#jjjjj", "Jöta#ZAC"],
         "main": None
     },
     {
