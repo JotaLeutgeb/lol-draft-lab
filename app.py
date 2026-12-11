@@ -135,13 +135,19 @@ def load_api_data(count: int, queues: list[int] | None, team_hash: str):
     loader = MatchV5Client(api_key=os.environ.get("RIOT_API_KEY", "").strip())
     return loader.load_team_matches(count_per_player=count, queues=queues)
 
-@st.cache_data(ttl=300, show_spinner="Cargando partidas del equipo desde Supabase...")
+@st.cache_data(ttl=300, show_spinner="Cargando partidas del equipo...")
 def load_supabase_data():
-    """Carga df_p, df_t, df_e desde las tablas team_* de Supabase."""
+    """Carga df_p, df_t, df_e desde Supabase o Parquet local."""
     loader = MatchV5Client(api_key="")
     return loader.load_team_matches_from_supabase()
 
-@st.cache_data(ttl=3600, show_spinner="Sincronizando benchmarks...")
+@st.cache_data(ttl=300, show_spinner="Cargando partidas locales...")
+def load_local_data():
+    """Carga df_p, df_t, df_e desde data/processed/team/*.parquet."""
+    loader = MatchV5Client(api_key="")
+    return loader.load_team_matches_from_local()
+
+@st.cache_data(ttl=3600, show_spinner="Cargando benchmarks...")
 def load_benchmarks(region: str, patch: str):
     loader = MatchV5Client(os.environ.get("RIOT_API_KEY", ""))
     return loader.get_benchmarks_from_supabase(region, patch)
@@ -372,27 +378,59 @@ with st.sidebar:
     df_bench = load_benchmarks(benchmark_region, patch)
 
     if df_bench.empty:
-        st.warning(f"Sin benchmarks para patch {patch}. Ejecuta el ETL.")
+        st.info("Sin benchmarks Challenger locales (opcional para Draft Lab / Build Lab).", icon="ℹ️")
     else:
         st.success(f"Standard: CHALLENGER ({benchmark_region})", icon="🏆")
 
     st.markdown("---")
     st.markdown("**Fuente de datos**")
+    supabase_ok = bool(
+        (os.environ.get("SUPABASE_URL") or os.environ.get("NEXT_PUBLIC_SUPABASE_URL"))
+        and (
+            os.environ.get("SUPABASE_KEY")
+            or os.environ.get("NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY")
+            or os.environ.get("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY")
+        )
+    )
+    source_options = ["📁 Local / Repo (Parquet)", "🌐 Riot API"]
+    if supabase_ok:
+        source_options.append("☁️ Supabase (equipo)")
+
     data_source = st.radio(
         "Cargar desde:",
-        options=["☁️ Supabase (equipo)", "🌐 Riot API"],
+        options=source_options,
         index=0,
         horizontal=True,
-        help="Supabase: partidas ya subidas con upload_team_match.py. Riot API: descarga en vivo (requiere API Key)."
+        help="Local: lee data/processed/team/*.parquet sin DB externa. Riot API: descarga en vivo (requiere API Key)."
     )
+    use_local = data_source.startswith("📁")
     use_supabase = data_source.startswith("☁️")
 
-    if use_supabase:
-        supabase_ok = bool(
-            os.environ.get("SUPABASE_URL") or os.environ.get("NEXT_PUBLIC_SUPABASE_URL")
+    if use_local:
+        local_team_exists = (config.DATA_PROCESSED_DIR / "team" / "participants.parquet").exists()
+        load_local_btn = st.button(
+            "📁 Cargar desde Local (Parquet)", type="primary",
+            disabled=not local_team_exists, width='stretch'
         )
-        if not supabase_ok:
-            st.error("Sin URL de Supabase en .env", icon="🗄️")
+        if not local_team_exists:
+            st.caption("Aún no hay partidas locales en `data/processed/team/`. Podés descargarlas con Riot API o usar Draft Lab / Build Lab directo.")
+        if load_local_btn:
+            try:
+                st.cache_data.clear()
+                dp, dt, de = load_local_data()
+                if not dp.empty:
+                    st.session_state.df_p = dp
+                    st.session_state.df_t = dt
+                    st.session_state.df_e = de
+                    st.session_state.team_data_loaded = True
+                    n_matches_loaded = dp["match_id"].nunique()
+                    st.sidebar.success(f"¡{n_matches_loaded} partidas cargadas localmente!")
+                    st.rerun()
+                else:
+                    st.sidebar.warning("No se encontraron partidas en `data/processed/team/`.")
+            except Exception as e:
+                st.sidebar.error(f"Error cargando datos locales: {e}")
+    elif use_supabase:
         load_supabase_btn = st.button(
             "☁️ Cargar desde Supabase", type="primary",
             disabled=not supabase_ok, width='stretch'
@@ -411,8 +449,7 @@ with st.sidebar:
                     st.rerun()
                 else:
                     st.sidebar.warning(
-                        "No hay partidas en Supabase. "
-                        "Usa: python upload_team_match.py --all-cached"
+                        "No hay partidas en Supabase."
                     )
             except Exception as e:
                 st.sidebar.error(f"Error Supabase: {e}")
@@ -442,20 +479,21 @@ with st.sidebar:
                 team_hash = str(config.TEAM_PLAYERS)
                 dp, dt, de = load_api_data(n_matches, queues_val, team_hash)
                 if not dp.empty:
+                    MatchV5Client(api_key="").save_team_matches_to_local(dp, dt, de)
                     st.session_state.df_p = dp
                     st.session_state.df_t = dt
                     st.session_state.df_e = de
                     st.session_state.team_data_loaded = True
-                    st.sidebar.success(f"¡{len(dp['match_id'].unique())} partidas cargadas!")
+                    st.sidebar.success(f"¡{len(dp['match_id'].unique())} partidas cargadas y cacheadas localmente!")
                     st.rerun()
                 else:
                     st.sidebar.warning("No se encontraron partidas con los filtros seleccionados.")
             except Exception as e:
                 st.sidebar.error(f"Error: {e}")
 
-    if use_supabase and st.session_state.team_data_loaded:
+    if (use_local or use_supabase) and st.session_state.team_data_loaded:
         st.markdown("---")
-        st.markdown("**Filtrar Datos (Supabase):**")
+        st.markdown("**Filtrar Datos:**")
         scrim_filter = st.radio(
             "Tipo de partida:",
             options=["Todas", "Oficiales (Flex)", "Scrims (Customs)"],
@@ -500,7 +538,7 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
 features = {}
 if st.session_state.team_data_loaded:
     df_p_filtered = st.session_state.df_p.copy()
-    if use_supabase and "is_custom" in df_p_filtered.columns:
+    if (use_local or use_supabase) and "is_custom" in df_p_filtered.columns:
         if scrim_filter == "Oficiales (Flex)":
             df_p_filtered = df_p_filtered[df_p_filtered["is_custom"] == False]
         elif scrim_filter == "Scrims (Customs)":
@@ -519,7 +557,7 @@ if st.session_state.team_data_loaded:
     _ids_str = str(sorted(list(valid_match_ids)))
     _cache_key = "team_" + hashlib.md5(_ids_str.encode()).hexdigest()[:10]
     
-    if use_supabase:
+    if (use_local or use_supabase) and "impact_score" in df_p_filtered.columns:
         features = build_features_from_db(
             _cache_key,
             df_p_filtered,

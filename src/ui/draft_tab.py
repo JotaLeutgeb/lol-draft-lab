@@ -10,7 +10,7 @@ from src.draft_engine import DraftEngine, DraftState, normalize_champ
 
 ROLE_ORDER  = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 ROLE_ICONS  = {"TOP": "🛡️", "JUNGLE": "🌿", "MID": "⚡", "BOT": "🏹", "SUPPORT": "💎"}
-QUALITY_LEAGUES = ["LCK", "LPL", "LCS", "LEC", "CBLOL"]
+QUALITY_LEAGUES = ["LCK", "LPL", "LCS", "LEC", "CBLOL", "LCP", "WLDs", "MSI", "FST"]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)

@@ -199,7 +199,13 @@ class DraftEngine:
     def available_patches(self) -> list[str]:
         if not self.is_ready():
             return []
-        return sorted(self.df["patch"].unique(), reverse=True)
+        def _patch_key(p: str) -> tuple[int, int]:
+            try:
+                parts = str(p).split(".")
+                return (int(parts[0]), int(parts[1]))
+            except Exception:
+                return (0, 0)
+        return sorted(self.df["patch"].dropna().unique(), key=_patch_key, reverse=True)
 
     def available_leagues(self) -> list[str]:
         if not self.is_ready():

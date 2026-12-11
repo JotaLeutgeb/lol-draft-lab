@@ -15,7 +15,11 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-from supabase import create_client, Client
+try:
+    from supabase import create_client, Client
+except ImportError:
+    create_client = None  # type: ignore
+    Client = object  # type: ignore
 from dotenv import load_dotenv
 
 from src.utils.ddragon import fetch_core_items

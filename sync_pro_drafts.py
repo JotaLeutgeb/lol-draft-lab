@@ -35,7 +35,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 ROLE_ORDER = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 
 # Ligas "de calidad" incluidas en el análisis
-QUALITY_LEAGUES = {"LCK", "LPL", "LCS", "LEC", "CBLOL", "VCS", "PCS", "LLA"}
+QUALITY_LEAGUES = {
+    "LCK", "LPL", "LCS", "LEC", "CBLOL", "VCS", "PCS", "LLA",
+    "LCP", "WLDs", "MSI", "FST", "EWC",
+}
 
 # Alias de ligas en OE → etiqueta canónica
 LEAGUE_ALIAS = {
@@ -48,6 +51,11 @@ LEAGUE_ALIAS = {
     "VCS": "VCS",
     "PCS": "PCS",
     "LLA": "LLA",
+    "LCP": "LCP",
+    "WLDS": "WLDs",
+    "MSI": "MSI",
+    "FST": "FST",
+    "EWC": "EWC",
 }
 
 # Roles OE → canónico
@@ -71,11 +79,23 @@ OE_GDRIVE_FILE_IDS: dict[int, str] = {
 }
 
 
-def download_oe_csv(year: int) -> pd.DataFrame:
+def download_oe_csv(year: int, use_cache: bool = False) -> pd.DataFrame:
     """
     Descarga el CSV de Oracle's Elixir desde Google Drive.
     Requiere: pip install gdown
     """
+    output_path = OUTPUT_DIR / f"oe_{year}_raw.csv"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    if use_cache and output_path.exists():
+        logger.info(f"Usando CSV OE cacheado localmente: {output_path}")
+        try:
+            df = pd.read_csv(output_path, dtype={"patch": str}, low_memory=False)
+            logger.info(f"OE {year} cargado: {len(df)} filas, {df['gameid'].nunique()} partidas.")
+            return df
+        except Exception as e:
+            logger.warning(f"No se pudo leer cache OE ({e}), re-descargando...")
+
     try:
         import gdown  # type: ignore
     except ImportError:
@@ -88,13 +108,11 @@ def download_oe_csv(year: int) -> pd.DataFrame:
         return pd.DataFrame()
 
     url = f"https://drive.google.com/uc?id={file_id}&export=download"
-    output_path = OUTPUT_DIR / f"oe_{year}_raw.csv"
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"Descargando Oracle's Elixir {year} desde Google Drive (ID: {file_id})...")
     try:
         gdown.download(url, str(output_path), quiet=False)
-        df = pd.read_csv(output_path, low_memory=False)
+        df = pd.read_csv(output_path, dtype={"patch": str}, low_memory=False)
         logger.info(f"OE {year} descargado: {len(df)} filas, {df['gameid'].nunique()} partidas.")
         return df
     except Exception as e:
@@ -121,8 +139,10 @@ def parse_oe_csv(df_raw: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
 
     # Normalizar columnas de league y side
-    df_raw["league"] = df_raw.get("league", "UNKNOWN").str.upper().str.strip()
-    df_raw["side"]   = df_raw.get("side", "").str.strip()
+    df_raw["league"] = df_raw.get("league", "UNKNOWN").astype(str).str.upper().str.strip().map(
+        lambda x: LEAGUE_ALIAS.get(x, x)
+    )
+    df_raw["side"] = df_raw.get("side", "").astype(str).str.strip()
 
     # Filtrar solo ligas de calidad
     df_raw = df_raw[df_raw["league"].isin(QUALITY_LEAGUES)].copy()
@@ -180,7 +200,7 @@ def parse_oe_csv(df_raw: pd.DataFrame) -> pd.DataFrame:
 
         rec = {
             "gameid":     str(game_id),
-            "league":     str(b.get("league", "UNKNOWN")).upper(),
+            "league":     str(b.get("league", "UNKNOWN")),
             "patch":      patch,
             "date":       str(b.get("date", "")),
             "blue_team":  str(b.get("teamname", "")),
@@ -222,6 +242,10 @@ def parse_oe_csv(df_raw: pd.DataFrame) -> pd.DataFrame:
 
 # Mapeo leagues en Leaguepedia → etiqueta canónica
 LP_TOURNAMENT_LEAGUE_MAP = {
+    "WORLDS": "WLDs",
+    "MSI": "MSI",
+    "FIRST STAND": "FST",
+    "LCP": "LCP",
     "LCK": "LCK",
     "LPL": "LPL",
     "LCS": "LCS",
@@ -233,16 +257,48 @@ LP_TOURNAMENT_LEAGUE_MAP = {
     "LLA": "LLA",
 }
 
+_LP_EXCLUDE_TOKENS = ("ACADEMY", "CHALLENGERS", "LCK AS", "LCK CL", "2ND DIVISION", "PROMOTION")
+
 
 def _detect_league_from_tournament(tournament: str) -> Optional[str]:
     t_upper = tournament.upper()
+    if any(tok in t_upper for tok in _LP_EXCLUDE_TOKENS):
+        return None
     for key, val in LP_TOURNAMENT_LEAGUE_MAP.items():
         if key in t_upper:
             return val
     return None
 
 
-def fetch_leaguepedia(patches: list[str], leagues: list[str] | None = None, delay: float = 2.0) -> pd.DataFrame:
+def _lp_patch_variants(patch: str) -> list[str]:
+    """Leaguepedia usa 26.xx en 2026 mientras DDragon/OE usan 16.xx."""
+    variants = [patch]
+    try:
+        major, minor = map(int, patch.split("."))
+        if major < 20:
+            variants.append(f"{major + 10}.{minor}")
+        elif major >= 20:
+            variants.append(f"{major - 10}.{minor}")
+    except Exception:
+        pass
+    return list(dict.fromkeys(variants))
+
+
+def _normalize_patch_str(raw_patch: str) -> str:
+    p = str(raw_patch).strip()
+    try:
+        parts = p.split(".")
+        if len(parts) >= 2:
+            major, minor = int(parts[0]), int(parts[1])
+            if major >= 26:
+                major -= 10
+            return f"{major}.{minor}"
+    except Exception:
+        pass
+    return p
+
+
+def fetch_leaguepedia(patches: list[str], leagues: list[str] | None = None, delay: float = 2.5) -> pd.DataFrame:
     """
     Descarga datos del parche actual desde Leaguepedia via mwclient.
     Usa dos queries separadas (ScoreboardGames + ScoreboardPlayers) para evitar
@@ -260,7 +316,9 @@ def fetch_leaguepedia(patches: list[str], leagues: list[str] | None = None, dela
     all_records = []
 
     for patch in patches:
-        logger.info(f"Leaguepedia: buscando partidas del parche {patch}...")
+        variants = _lp_patch_variants(patch)
+        where_clause = " OR ".join(f'Patch="{v}"' for v in variants)
+        logger.info(f"Leaguepedia: buscando partidas del parche {patch} ({variants})...")
         offset = 0
         limit  = 500
         games_meta: dict[str, dict] = {}
@@ -272,8 +330,8 @@ def fetch_leaguepedia(patches: list[str], leagues: list[str] | None = None, dela
                 result = site.api(
                     "cargoquery",
                     tables="ScoreboardGames",
-                    fields="GameId,Tournament,Patch,Team1,Team2,Winner,DateTime__UTC,BansTeam1,BansTeam2,PicksTeam1,PicksTeam2",
-                    where=f'Patch="{patch}"',
+                    fields="GameId,Tournament,Patch,Team1,Team2,Winner,DateTime_UTC,Team1Bans,Team2Bans,Team1Picks,Team2Picks",
+                    where=where_clause,
                     limit=limit,
                     offset=offset,
                 )
@@ -301,10 +359,10 @@ def fetch_leaguepedia(patches: list[str], leagues: list[str] | None = None, dela
                     "team2":      d.get("Team2", ""),
                     "winner":     d.get("Winner", ""),
                     "date":       d.get("DateTime UTC", ""),
-                    "bans_t1":    d.get("BansTeam1", ""),
-                    "bans_t2":    d.get("BansTeam2", ""),
-                    "picks_t1":   d.get("PicksTeam1", ""),
-                    "picks_t2":   d.get("PicksTeam2", ""),
+                    "bans_t1":    d.get("Team1Bans", ""),
+                    "bans_t2":    d.get("Team2Bans", ""),
+                    "picks_t1":   d.get("Team1Picks", ""),
+                    "picks_t2":   d.get("Team2Picks", ""),
                     "league":     league,
                     "players":    [],
                 }
@@ -374,7 +432,8 @@ def fetch_leaguepedia(patches: list[str], leagues: list[str] | None = None, dela
         for gid, data in games_meta.items():
             blue_team = data["team1"]
             red_team  = data["team2"]
-            winner    = "Blue" if data["winner"] == blue_team else "Red"
+            raw_winner = str(data["winner"]).strip()
+            winner    = "Blue" if raw_winner in ("1", blue_team) else "Red"
 
             b_bans = parse_bans(data["bans_t1"])
             r_bans = parse_bans(data["bans_t2"])
@@ -395,12 +454,11 @@ def fetch_leaguepedia(patches: list[str], leagues: list[str] | None = None, dela
                 elif team == red_team:
                     red_picks[role] = champ
 
-            p = data["patch"].strip()
-            try:
-                parts = p.split(".")
-                patch_norm = f"{int(parts[0])}.{int(parts[1])}" if len(parts) >= 2 else p
-            except Exception:
-                patch_norm = p
+            # Evitar emitir registros incompletos (por ej. si ScoreboardPlayers dio rate-limit)
+            if any(v is None for v in blue_picks.values()) or any(v is None for v in red_picks.values()):
+                continue
+
+            patch_norm = _normalize_patch_str(data["patch"])
 
             rec = {
                 "gameid":    gid,
@@ -508,6 +566,7 @@ def main():
     parser.add_argument("--patch",    type=str, default=None, help="Patch para Leaguepedia (default: actual)")
     parser.add_argument("--year",     type=int, default=2026, help="Año para OE (default: 2026)")
     parser.add_argument("--lp-patches", type=int, default=3, help="Últimos N patches desde Leaguepedia")
+    parser.add_argument("--use-cached-oe", action="store_true", help="Reusar CSV de OE ya descargado localmente")
     args = parser.parse_args()
 
     df_oe = pd.DataFrame()
@@ -515,7 +574,7 @@ def main():
 
     # Oracle's Elixir
     if not args.lp_only:
-        df_raw = download_oe_csv(args.year)
+        df_raw = download_oe_csv(args.year, use_cache=args.use_cached_oe)
         if not df_raw.empty:
             df_oe = parse_oe_csv(df_raw)
 

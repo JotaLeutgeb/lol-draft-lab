@@ -12,7 +12,11 @@ import concurrent.futures
 import pandas as pd
 import requests
 import os
-from supabase import create_client, Client
+try:
+    from supabase import create_client, Client
+except ImportError:
+    create_client = None  # type: ignore
+    Client = object  # type: ignore
 
 import json
 from pymongo import MongoClient
@@ -274,8 +278,8 @@ class MatchV5Client:
                         for q in queue_list:
                             # Si q es 0 (Custom), en la API de Riot se pide sin el param queue
                             q_param = q if q != 0 else None
-                            # Aumentamos la profundidad de escaneo para que las partidas de Solo Queue no oculten los partidos de equipo completo
-                            scan_depth = max(100, count_per_player * 5)
+                            # La API de Riot permite un máximo de 100 matches por request.
+                            scan_depth = min(100, max(20, count_per_player * 2 if q_param else count_per_player * 5))
                             ids = self.get_match_ids_by_puuid(puuid, count=scan_depth, queue=q_param)
                             player_matches.update(ids)
             if player_matches:
@@ -331,25 +335,64 @@ class MatchV5Client:
                 try: p.unlink()
                 except Exception: pass
 
-        import pandas as pd
         df_p = pd.concat(all_p, ignore_index=True) if all_p else pd.DataFrame()
         df_t = pd.concat(all_t, ignore_index=True) if all_t else pd.DataFrame()
         df_e = pd.concat(all_e, ignore_index=True) if all_e else pd.DataFrame()
         return df_p, df_t, df_e
 
+    def save_team_matches_to_local(
+        self, df_p: pd.DataFrame, df_t: pd.DataFrame, df_e: pd.DataFrame
+    ) -> Path:
+        """Persiste partidas del equipo en archivos Parquet locales (sin Supabase)."""
+        team_dir = config.DATA_PROCESSED_DIR / "team"
+        team_dir.mkdir(parents=True, exist_ok=True)
+        if not df_p.empty:
+            df_p.to_parquet(team_dir / "participants.parquet", index=False)
+        if not df_t.empty:
+            df_t.to_parquet(team_dir / "timeline.parquet", index=False)
+        if not df_e.empty:
+            df_e.to_parquet(team_dir / "events.parquet", index=False)
+        logger.info(f"Datos de equipo guardados localmente en {team_dir}")
+        return team_dir
+
+    def load_team_matches_from_local(self) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        """Carga partidas del equipo desde Parquet locales en data/processed/team/."""
+        team_dir = config.DATA_PROCESSED_DIR / "team"
+        p_path = team_dir / "participants.parquet"
+        t_path = team_dir / "timeline.parquet"
+        e_path = team_dir / "events.parquet"
+
+        if not p_path.exists():
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+        try:
+            df_p = pd.read_parquet(p_path)
+            df_t = pd.read_parquet(t_path) if t_path.exists() else pd.DataFrame()
+            df_e = pd.read_parquet(e_path) if e_path.exists() else pd.DataFrame()
+
+            if not df_t.empty:
+                if "timestamp_ms" in df_t.columns and "timestamp" not in df_t.columns:
+                    df_t = df_t.rename(columns={"timestamp_ms": "timestamp"})
+                if "timestamp_min" not in df_t.columns and "timestamp" in df_t.columns:
+                    df_t["timestamp_min"] = df_t["timestamp"] / 60_000.0
+
+            if not df_e.empty:
+                if "timestamp_ms" in df_e.columns and "timestamp" not in df_e.columns:
+                    df_e = df_e.rename(columns={"timestamp_ms": "timestamp"})
+                if "timestamp_min" not in df_e.columns and "timestamp" in df_e.columns:
+                    df_e["timestamp_min"] = df_e["timestamp"] / 60_000.0
+
+            return df_p, df_t, df_e
+        except Exception as e:
+            logger.error(f"Error cargando datos locales de equipo: {e}")
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
     def load_team_matches_from_supabase(self) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """
-        Carga las partidas del equipo directamente desde Supabase.
-        Retorna el mismo formato (df_p, df_t, df_e) que load_team_matches().
-
-        Ventajas vs carga por API:
-          - No requiere Riot API key activa
-          - Datos persistentes entre sesiones (sin re-descarga)
-          - Funciona offline (datos ya cargados en la nube)
+        Carga las partidas del equipo desde Supabase, o desde Parquet local si no hay Supabase.
         """
-        if not self.supabase:
-            logger.error("Supabase no configurado. Revisa SUPABASE_URL y SUPABASE_KEY en .env")
-            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        if not self.supabase or create_client is None:
+            return self.load_team_matches_from_local()
 
         try:
             def _fetch_all(query):
@@ -427,10 +470,36 @@ class MatchV5Client:
             logger.error(f"Error cargando desde Supabase: {e}")
             return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
+    def get_benchmarks_from_local(self, region: str, patch: str) -> pd.DataFrame:
+        """Lee benchmarks desde Parquet local (data/processed/benchmarks/benchmarks_summary.parquet)."""
+        bench_path = config.DATA_PROCESSED_DIR / "benchmarks" / "benchmarks_summary.parquet"
+        if not bench_path.exists():
+            return pd.DataFrame()
+        try:
+            df = pd.read_parquet(bench_path)
+            if df.empty:
+                return df
+            if "patch" in df.columns and patch:
+                sub = df[df["patch"].astype(str) == str(patch)]
+                if sub.empty:
+                    latest_patch = sorted(df["patch"].dropna().astype(str).unique())[-1]
+                    sub = df[df["patch"].astype(str) == latest_patch]
+                df = sub
+            for col in ["kda", "vision_per_min", "impact_score", "sample_size", "role"]:
+                if col not in df.columns:
+                    df[col] = None
+            return df
+        except Exception as e:
+            logger.error(f"Error leyendo benchmarks locales: {e}")
+            return pd.DataFrame()
+
     def get_benchmarks_from_supabase(self, region: str, patch: str) -> pd.DataFrame:
-        """Lee los benchmarks en formato ancho desde Supabase."""
-        if not self.supabase:
-            logger.error("Supabase no configurado.")
+        """Lee benchmarks desde Parquet local primero, o desde Supabase si está configurado."""
+        local_df = self.get_benchmarks_from_local(region, patch)
+        if not local_df.empty:
+            return local_df
+
+        if not self.supabase or create_client is None:
             return pd.DataFrame()
             
         try:
